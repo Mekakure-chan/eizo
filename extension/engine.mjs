@@ -1,5 +1,5 @@
 import { acquireRun } from './acquire-run.mjs';
-import { exportMime, exportName, finishMergeFailure, openExport } from './queue-transfer.mjs';
+import { exportMime, exportName, finishMergeFailure, openExport, settleTsFailure, tsConversionFailure } from './queue-transfer.mjs';
 import { dropFiles, removeExport, runLock, spool } from './queue-files.mjs';
 import { acquireSaveSlot, commitStatus, folderLabel, getFolderSettings, selectedFolder, reserveDestination, removeEmptyReservation, saveProgress, saveWaitText, storageSaveText } from './save-folder.mjs';
 import { enginePlayer, host } from './engine-player.mjs';
@@ -41,32 +41,10 @@ async function browserSave(file, filename, ext, rpc, signal, onWriting) {
   }
 }
 
-async function save(page, ready, raw, folderOnly, signal, rpc, write) {
-  const ext = raw && ready.output.raw ? 'ts' : ready.output.extension;
-  const filename = exportName(page,ready.output,ext);
-  ready = {...ready,folderPermission:false,backgroundSave:false,saveStage:null,progressDetail:null,destinationName:null};
-  let writer, folder, reserved, releaseSlot, saved, temporary = false, phase = 'ready';
+async function writeDestination(page, saving, ext, folder, signal, rpc, write) {
+  const filename = exportName(page,saving.output,ext);
+  let writer, reserved, temporary = false;
   try {
-    // Bind the actual handle before publishing saveQueued. Switching or removing a preset cannot redirect this job.
-    const settings = await getFolderSettings(page.incognito ? 'private' : 'normal');
-    const target = selectedFolder(settings);
-    folder = target?.handle;
-    if (!folder && folderOnly) {
-      await write({...ready,text:'「保存」を押して保存先を選べます。'},phase);
-      return;
-    }
-    const saving = {...ready,phase:'saving',backgroundSave:true,destinationName:target ? folderLabel(settings, target) : null};
-    if (!await write({...saving,phase:'saveQueued',text:saveWaitText,progress:null}, phase)) return;
-    phase = 'saveQueued';
-    releaseSlot = await acquireSaveSlot(signal);
-    signal.throwIfAborted();
-    if (folder && await folder.queryPermission({mode:'readwrite'}) !== 'granted') {
-      throw new DOMException('フォルダーへの書き込み許可が必要です。','NotAllowedError');
-    }
-    const writing = {...saving,saveStage:folder ? null : 'preparing',
-      text:folder ? storageSaveText : '保存先を選ぶ前に、動画ファイルを準備しています。'};
-    if (!await write({...writing,progress:0},phase)) return;
-    phase = 'saving';
     const output = await openExport(page.run,ext);
     signal.throwIfAborted();
     let file = folder ? null : output.file;
@@ -75,9 +53,9 @@ async function save(page, ready, raw, folderOnly, signal, rpc, write) {
       temporary = !folder;
       writer = await handle.createWritable();
       const duration = await output.writeTo(writer,signal,saveProgress(progress => {
-        void write({...writing,progress},'saving').catch(() => {});
+        void write({...saving,progress},'saving').catch(() => {});
       }));
-      if (ready.output.omittedRanges && Number.isFinite(duration)) saving.output = {...ready.output, duration};
+      if (saving.output.omittedRanges && Number.isFinite(duration)) saving.output = {...saving.output, duration};
       signal.throwIfAborted();
       if (folder && !await write({...saving,...commitStatus},'saving')) throw new DOMException('保存が中断しました。','AbortError');
       signal.throwIfAborted();
@@ -85,19 +63,66 @@ async function save(page, ready, raw, folderOnly, signal, rpc, write) {
       if (temporary) file = await handle.getFile();
     }
     if (!folder) {
-      if (!await write({...saving,saveStage:'choosing',text:'Chromeで保存先を選んでください。',progress:null},phase)) return;
+      if (!await write({...saving,saveStage:'choosing',text:'Chromeで保存先を選んでください。',progress:null},'saving')) return;
       await browserSave(file,filename,ext,rpc,signal,() =>
-        write({...saving,text:storageSaveText,progress:null},'saving'));
+        write({...saving,saveStage:null,text:storageSaveText,progress:null},'saving'));
     }
     const savedName = reserved?.name || '動画';
     reserved = null;
-    saved = {run:page.run,phase:'saved',text:savedName + ' を保存しました。',progress:null,
-      ...(ready.output.omittedRanges ? {omittedRanges:ready.output.omittedRanges,
-        sourceDuration:ready.output.sourceDuration, duration:saving.output.duration} : {}),
+    return {run:page.run,phase:'saved',text:savedName + ' を保存しました。',progress:null,
+      ...(saving.tsFallback ? {tsFallback:saving.tsFallback} : {}),
+      ...(saving.output.omittedRanges ? {omittedRanges:saving.output.omittedRanges,
+        sourceDuration:saving.output.sourceDuration, duration:saving.output.duration} : {}),
       closeViewer:folder ? page.owner : null, destinationName:saving.destinationName};
-  } catch (error) {
+  } finally {
     if (writer) await writer.abort().catch(() => {});
     if (reserved) await removeEmptyReservation(folder,reserved).catch(() => {});
+    if (temporary) await removeExport(page.run).catch(() => {});
+  }
+}
+
+async function save(page, ready, raw, folderOnly, tsMode, signal, rpc, write) {
+  const ext = raw && ready.output.raw ? 'ts' : ready.output.extension;
+  ready = {...ready,folderPermission:false,backgroundSave:false,saveStage:null,progressDetail:null,destinationName:null};
+  if (ready.tsFallback === 'ask') ready.tsFallback = 'accepted';
+  let folder, releaseSlot, saved, phase = 'ready';
+  try {
+    // Both formats belong to the same save, with one writer slot and one destination.
+    const settings = await getFolderSettings(page.incognito ? 'private' : 'normal');
+    const target = selectedFolder(settings);
+    folder = target?.handle;
+    if (!folder && folderOnly) {
+      await write({...ready,text:'「保存」を押して保存先を選べます。'},phase);
+      return;
+    }
+    const saving = {...ready,phase:'saving',backgroundSave:true,destinationName:target ? folderLabel(settings,target) : null};
+    if (!await write({...saving,phase:'saveQueued',text:saveWaitText,progress:null},phase)) return;
+    phase = 'saveQueued';
+    releaseSlot = await acquireSaveSlot(signal);
+    signal.throwIfAborted();
+    if (folder && await folder.queryPermission({mode:'readwrite'}) !== 'granted') {
+      throw new DOMException('フォルダーへの書き込み許可が必要です。','NotAllowedError');
+    }
+    const writing = {...saving,saveStage:folder ? null : 'preparing',progress:0,
+      text:folder ? storageSaveText : '保存先を選ぶ前に、動画ファイルを準備しています。'};
+    if (!await write(writing,phase)) return;
+    phase = 'saving';
+    try {
+      saved = await writeDestination(page,writing,ext,folder,signal,rpc,write);
+    } catch (error) {
+      const reason = tsConversionFailure(ready.output,ext,error);
+      if (!reason) throw error;
+      signal.throwIfAborted();
+      if (tsMode !== 'auto') {
+        await settleTsFailure(page.run,ready,reason,tsMode,next => write(next,phase));
+        return;
+      }
+      ready = {...ready,tsFallback:'auto',output:{...ready.output,extension:'ts'}};
+      const rawSave = {...writing,tsFallback:'auto',output:ready.output,text:'取得済みの動画を元のTS形式で保存しています。'};
+      if (!await write(rawSave,phase)) return;
+      saved = await writeDestination(page,rawSave,'ts',folder,signal,rpc,write);
+    }
+  } catch (error) {
     if (await finishMergeFailure(page.run,error,ready.output.omittedRanges,next => write(next,'saving'))) return;
     if (error.missingSpool) await write({phase:'interrupted',text:error.message,progress:null},phase);
     else {
@@ -109,11 +134,10 @@ async function save(page, ready, raw, folderOnly, signal, rpc, write) {
     }
     return;
   } finally {
-    if (temporary) await removeExport(page.run).catch(() => {});
     releaseSlot?.();
   }
   // The destination has committed. Only its queue entry can still need a retry.
-  if (await write(saved,'saving')) await dropFiles(page.run).catch(() => {});
+  if (saved && await write(saved,'saving')) await dropFiles(page.run).catch(() => {});
 }
 
 async function publishCompletion(rpc, state, expectedPhase) {
@@ -129,12 +153,13 @@ async function publishCompletion(rpc, state, expectedPhase) {
   throw lastError;
 }
 
-async function perform({page,action,raw,folderCheck}, controller, stop) {
+async function perform({page,action,raw,folderCheck,tsMode}, controller, stop) {
   const key = {id:page.id,run:page.run};
   const rpc = (op, data) => host(op,{...key,...data});
   let previousWrite = Promise.resolve();
   function write(state, expectedPhase) {
-    const completion = state.phase === 'saved' || (state.phase === 'ready' && ['fetching','recording'].includes(expectedPhase));
+    const completion = state.phase === 'saved' || state.phase === 'mergeFailed' ||
+      (state.phase === 'ready' && (['fetching','recording'].includes(expectedPhase) || state.tsFallback === 'ask'));
     const pending = previousWrite.then(() => completion ? publishCompletion(rpc,state,expectedPhase) : rpc('write',{state,expectedPhase}));
     previousWrite = pending.catch(() => {});
     return pending;
@@ -153,7 +178,7 @@ async function perform({page,action,raw,folderCheck}, controller, stop) {
       if (!matchesFolderCheck(ready,folderCheck)) return;
       if (action === 'discard') {
         if (await write({phase:'canceled',text:'取得済みの動画を破棄しました。',progress:null},'ready')) await dropFiles(page.run);
-      } else await save(page,ready,raw,action === 'save-folder',controller.signal,rpc,write);
+      } else await save(page,ready,raw,action === 'save-folder',tsMode,controller.signal,rpc,write);
     });
   } else if (action === 'cancel' && ['permission','reader','method'].includes(state.phase)) {
     await write({phase:'canceled',text:'取得を中止しました。',progress:null},state.phase);

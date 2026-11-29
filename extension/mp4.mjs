@@ -5,7 +5,7 @@ import { Mp4MergeError } from './mp4-merge-error.mjs';
 // Keep the public names used by already shipped queues.
 export { Mp4MergeError, classifyMergeError } from './mp4-merge-error.mjs';
 
-const formatError = () => new Error('このTSの映像・音声をMP4にまとめられません。「元のTSを保存」で取得済みの動画を保存できます。');
+const boundaryError = () => new Mp4MergeError('取得したTSの長さと区間の記録が一致しません。');
 
 function setDuration(box, offset, scale, seconds) {
   // The bundled mux.js generator emits version-zero movie and track headers.
@@ -30,18 +30,18 @@ function tsTimeline(muxer) {
     muxer.on(kind + 'SegmentTimingInfo', value => timing.set(kind, value));
   }
   return {
-    advance() {
-      if (!timing.size) throw formatError();
+    advance(part) {
+      if (!timing.size) throw new Mp4MergeError(part + 'の再生時刻を読み取れませんでした。');
       const rewinds = [];
       for (const [kind, {start, end, prependedContentDuration}] of timing) {
-        if (!(end.dts > start.dts)) throw formatError();
+        if (!(end.dts > start.dts)) throw new Mp4MergeError(part + 'の終了時刻が開始時刻より後になっていません。');
         const last = tracks.get(kind);
         if (last && start.dts + (prependedContentDuration || 0) <= last.start) {
           rewinds.push(last.end - start.dts);
         }
       }
       if (rewinds.length) {
-        if (rewinds.length !== timing.size) throw new Mp4MergeError('映像と音声の時刻が別々に巻き戻ったため、同期を確認できません。');
+        if (rewinds.length !== timing.size) throw new Mp4MergeError(part + 'で映像と音声の時刻が別々に巻き戻ったため、同期を確認できません。');
         // Move both tracks together, preserving their relative start and every compressed sample.
         offset = Math.max(...rewinds);
       }
@@ -88,13 +88,13 @@ function segmentIndex(trackId, entries) {
   return data;
 }
 
-function shiftDecodeTimes(data, tracks, ticks, find) {
+function shiftDecodeTimes(data, tracks, ticks, find, part) {
   for (const traf of find(data, ['moof', 'traf'])) {
     const [header] = find(traf, ['tfhd']), [time] = find(traf, ['tfdt']);
     const id = new DataView(header.buffer, header.byteOffset, header.byteLength).getUint32(4);
     const track = tracks.find(track => track.id === id);
     // The bundled mux.js writes 64-bit tfdt values.
-    if (!track?.timescale || !time || time[0] !== 1 || time.length < 12) throw formatError();
+    if (!track?.timescale || !time || time[0] !== 1 || time.length < 12) throw new Mp4MergeError(part + 'の再生時刻を補正できませんでした。');
     const view = new DataView(time.buffer, time.byteOffset, time.byteLength);
     view.setBigUint64(4, view.getBigUint64(4) + BigInt(Math.round(ticks * track.timescale / 90000)));
   }
@@ -103,7 +103,7 @@ function shiftDecodeTimes(data, tracks, ticks, find) {
 export async function exportTsAsMp4(file, ends, duration, writer, signal, progress) {
   signal.throwIfAborted();
   if (!Array.isArray(ends) || !ends.length || ends.at(-1) !== file.size ||
-      ends.some((end,i) => !Number.isSafeInteger(end) || end <= (i ? ends[i-1] : 0))) throw formatError();
+      ends.some((end,i) => !Number.isSafeInteger(end) || end <= (i ? ends[i-1] : 0))) throw boundaryError();
   const { Transmuxer, probe } = globalThis.muxjs;
   const muxer = new Transmuxer({ remux: true, keepOriginalTimestamps: false });
   const timeline = tsTimeline(muxer);
@@ -112,14 +112,16 @@ export async function exportTsAsMp4(file, ends, duration, writer, signal, progre
   muxer.on('data', segment => events.push(segment));
 
   async function finishSegment(end) {
+    const part = (segment + 1) + '/' + ends.length + ' 区間目';
     muxer.flush();
-    if (!events.length) throw formatError();
-    const clock = timeline.advance();
+    if (!events.some(event => event.data?.length)) throw new Mp4MergeError(part + 'から映像も音声も読み取れませんでした。');
+    const clock = timeline.advance(part);
     let segmentSize = 0;
     for (const event of events) {
-      if (!['combined', 'video', 'audio'].includes(event.type) || !event.data.length) throw formatError();
+      if (!['combined', 'video', 'audio'].includes(event.type) || !event.data?.length) throw new Mp4MergeError(part + 'のトラックをMP4に書き出せませんでした。');
       const descriptions = probe.findBox(event.initSegment, ['moov', 'trak', 'mdia', 'minf', 'stbl', 'stsd']);
       const tracks = probe.tracks(event.initSegment);
+      if (!tracks.length || descriptions.length !== tracks.length) throw new Mp4MergeError(part + 'の映像・音声の形式を読み取れませんでした。');
       const signature = tracks.map((track, i) => track.id + '/' + track.codec + '/' + descriptions[i].join(',')).sort().join('|');
       if (!formats) {
         formats = signature;
@@ -127,14 +129,14 @@ export async function exportTsAsMp4(file, ends, duration, writer, signal, progre
         await writeMediaBlocks(event.initSegment, writer, signal);
         outputPosition += event.initSegment.length;
         indexTrack = (tracks.find(track => track.type === 'video') || tracks[0]).id;
-      } else if (formats !== signature) throw formatError();
+      } else if (formats !== signature) throw new Mp4MergeError(part + 'で映像・音声の構成または形式が変わりました。');
       if (indexed && !entries.length && !segmentSize) {
         groupLength = Math.min(0xffff, ends.length - segment);
         indexPosition = outputPosition;
         outputPosition += 40 + 12 * groupLength;
         await writer.seek(outputPosition);
       }
-      if (clock.offset) shiftDecodeTimes(event.data, tracks, clock.offset, probe.findBox);
+      if (clock.offset) shiftDecodeTimes(event.data, tracks, clock.offset, probe.findBox, part);
       signal.throwIfAborted();
       await writeMediaBlocks(event.data, writer, signal);
       segmentSize += event.data.length;
@@ -163,7 +165,7 @@ export async function exportTsAsMp4(file, ends, duration, writer, signal, progre
       let offset = 0;
       while (offset < value.byteLength) {
         signal.throwIfAborted();
-        if (segment >= ends.length) throw formatError();
+        if (segment >= ends.length) throw boundaryError();
         const count = Math.min(value.byteLength - offset, ends[segment] - consumed);
         muxer.push(value.subarray(offset, offset + count));
         consumed += count;
@@ -175,7 +177,7 @@ export async function exportTsAsMp4(file, ends, duration, writer, signal, progre
       }
     }
     signal.throwIfAborted();
-    if (!formats || segment !== ends.length) throw formatError();
+    if (!formats || segment !== ends.length) throw boundaryError();
     timeline.verify(duration);
   } finally {
     await reader.cancel().catch(() => {});

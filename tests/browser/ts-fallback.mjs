@@ -1,0 +1,120 @@
+import assert from 'node:assert/strict';
+import { seedFolderSetting } from './folder-presets.mjs';
+
+export const tsCases = ['tsstop','tsmanual','tsaskyes','tsaskno','tsauto','tsnative','tshealthy'];
+
+export function serveTsFixture(res, pathname, video) {
+  const leaf = pathname.split('/').at(-1);
+  if (leaf === 'playlist.m3u8') {
+    const extra = pathname.includes('/tshealthy/') ? '' : '#EXTINF:1,\nempty.ts\n';
+    res.writeHead(200,{'Content-Type':'application/vnd.apple.mpegurl'}).end(
+      '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.5,\nfirst.ts\n'+extra+'#EXT-X-ENDLIST\n');
+    return;
+  }
+  const packet = Buffer.alloc(188,0xff);
+  packet.set([0x47,0x1f,0xff,0x10]);
+  const bytes = leaf === 'first.ts' ? video : packet;
+  res.writeHead(200,{'Content-Type':'video/mp2t','Content-Length':bytes.length}).end(bytes);
+}
+
+export async function testTsFallback({mode,context,base,top,worker,until,startFromToolbar,panelView,clickPanel,nextQueue,bytes,useChromeFilename,lastNative,downloadCount}) {
+  const index = await context.newPage(), src = await context.newPage();
+  const media = top+'/ts-fallback/'+mode+'/playlist.m3u8';
+  const native = mode === 'tsnative', manual = mode === 'tsmanual' || native;
+  const healthy = mode === 'tshealthy', folder = 'TS-'+mode;
+  const policy = ['tsauto','tsnative','tshealthy'].includes(mode) ? 'auto' : mode.startsWith('tsask') ? 'ask' : 'stop';
+  const downloaded = await downloadCount();
+  const packet = Buffer.alloc(188,0xff); packet.set([0x47,0x1f,0xff,0x10]);
+  const expected = Buffer.concat([bytes,packet]);
+  let queue;
+  try {
+    if (!manual) await worker.evaluate(seedFolderSetting,{name:folder});
+    await index.goto(base+'/manager.html');
+    if (policy !== 'stop') {
+      await index.locator('#ts-fallback').selectOption(policy);
+      await index.reload();
+      await until(async () => (await index.locator('#ts-fallback').inputValue()) === policy,'fallback preference to survive reloading the list');
+    }
+    let tabId;
+    if (manual) {
+      if (native) {
+        await useChromeFilename(true);
+        await worker.evaluate(() => {
+          const download = chrome.downloads.download;
+          chrome.downloads.download = async options => {
+            const response = await fetch(options.url);
+            globalThis.tsDownloadMime = response.headers.get('content-type');
+            await response.body?.cancel();
+            return download(options);
+          };
+        });
+      }
+      const opened = nextQueue();
+      await index.evaluate(async ({url,label}) => (await import('./jobs.mjs')).openTransfer({kind:'hls',label,url}),{url:media,label:mode});
+      queue = await opened;
+      await queue.locator('#phase[data-state="ready"]').waitFor();
+      await queue.evaluate(() => { window.showSaveFilePicker = () => { window.unexpectedPicker = true; throw Error('Premature MP4 filename prompt'); }; });
+      await queue.locator('#save').click();
+    } else {
+      await src.goto(top+'/watch?case='+mode);
+      await src.evaluate(async ({url,name}) => {document.title = name; await (await fetch(url)).text();},{url:media,name:mode});
+      tabId = await worker.evaluate(async url => (await chrome.tabs.query({url}))[0].id,src.url());
+      await startFromToolbar(src,tabId);
+    }
+    const row = index.locator('#list li').filter({hasText:mode});
+    if (policy === 'stop') {
+      await row.getByText(/映像も音声も読み取れませんでした|このTSの映像・音声/).first().waitFor();
+      assert.match(await row.innerText(),/保存に失敗しました/);
+      assert.match(await row.innerText(),/2\/2 区間目から映像も音声も読み取れませんでした/);
+      assert.equal(await row.getByRole('button',{name:/^(保存|TSで保存|元のTSを保存|再取得)$/}).count(),0);
+      if (!manual) assert.equal((await panelView(tabId)).label,'保存に失敗しました');
+    } else if (policy === 'ask') {
+      await row.getByRole('button',{name:'TSで保存',exact:true}).waitFor();
+      assert.match(await row.innerText(),/2\/2 区間目/);
+      await index.evaluate(() => chrome.runtime.sendMessage({op:'save-ready-to-folder'}));
+      const stale = await index.evaluate(async url => {
+        const {page} = (await (await import('./queue.mjs')).allEntries(false)).find(entry => entry.page.job.url === url);
+        return Promise.all(['save','discard'].map(action => chrome.runtime.sendMessage({op:'list-action',id:page.id,run:page.run,phase:'ready',action})));
+      },media);
+      assert.ok(stale.every(reply => reply.value === false),'a delayed original action cannot answer a new TS prompt');
+      const name = mode === 'tsaskno' ? '保存しない' : 'TSで保存';
+      assert.ok((await panelView(tabId)).buttons.includes(name));
+      if (mode === 'tsaskno') { await clickPanel(src,tabId,name); await row.locator('[data-state="canceled"]').waitFor(); }
+      else { await src.close(); await row.getByRole('button',{name,exact:true}).click(); }
+    }
+    const saved = policy === 'auto' || mode === 'tsaskyes';
+    if (saved) {
+      const badge = row.locator('[data-state="saved"]');
+      await badge.waitFor();
+      assert.equal(await badge.innerText(),healthy ? '保存済み' : '保存済み（TS）');
+    }
+    if (manual) assert.equal(await queue.evaluate(() => !!window.unexpectedPicker),false);
+    assert.equal(await downloadCount(),downloaded+(native ? 1 : 0));
+    if (native) {
+      assert.equal(await worker.evaluate(() => globalThis.tsDownloadMime),'video/mp2t');
+      assert.deepEqual(await lastNative(mode+'.ts','ts'),expected);
+    }
+    if (!manual) {
+      const files = await index.evaluate(async name => {
+        const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle(name), found = [];
+        for await (const handle of dir.values()) found.push([handle.name,[...new Uint8Array(await (await handle.getFile()).arrayBuffer())]]);
+        return found;
+      },folder);
+      assert.deepEqual(files.map(f=>f[0]),saved ? [mode+(healthy ? '.mp4' : '.ts')] : []);
+      if (healthy) assert.equal(Buffer.from(files[0][1]).subarray(4,8).toString(),'ftyp');
+      else if (saved) assert.deepEqual(Buffer.from(files[0][1]),expected);
+    }
+    const run = await index.evaluate(async media => (await (await import('./queue.mjs')).allEntries(false)).find(e=>e.page.job.url===media).page.run,media);
+    await until(() => index.evaluate(async run => {
+      try { await (await import('./queue-files.mjs')).getResult(run); return false; }
+      catch (error) { return error.missingSpool; }
+    },run),'completed or declined TS to release its temporary file');
+    console.log(mode,'verified TS conversion failure, disposition and cleanup');
+  } finally {
+    if (native) await useChromeFilename(false);
+    await worker.evaluate(() => chrome.storage.local.remove('hls-ts-fallback:normal'));
+    if (queue && !queue.isClosed()) await queue.close();
+    if (!src.isClosed()) await src.close();
+    await index.close();
+  }
+}

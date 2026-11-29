@@ -10,6 +10,13 @@ export async function readGapPreference(incognito) {
   return (await chrome.storage.local.get(key))[key] !== false;
 }
 
+export const tsFallbackKey = incognito => 'hls-ts-fallback:' + (incognito ? 'private' : 'normal');
+export const tsFallbackMode = value => ['ask','auto'].includes(value) ? value : 'stop';
+export async function readTsFallback(incognito) {
+  const key = tsFallbackKey(incognito);
+  return tsFallbackMode((await chrome.storage.local.get(key))[key]);
+}
+
 export function omissionText(state, limit) {
   const ranges = state.omittedRanges ?? state.output?.omittedRanges;
   if (!ranges?.length) return '';
@@ -27,6 +34,11 @@ export const phaseNames = {
   failed: 'エラー', mergeFailed: '結合に失敗しました', interrupted: '中断', canceled: 'キャンセル'
 };
 export function phaseLabel(state) {
+  if (state.tsFallback) {
+    if (state.phase === 'mergeFailed') return '保存に失敗しました';
+    if (state.phase === 'ready') return state.tsFallback === 'ask' ? 'TS保存の確認待ち' : 'TSの保存待ち';
+    if (state.phase === 'saved') return '保存済み（TS）';
+  }
   if (['ready','saved'].includes(state.phase) && (state.omittedRanges ?? state.output?.omittedRanges)?.length) {
     return phaseNames[state.phase] + '（欠損あり）';
   }

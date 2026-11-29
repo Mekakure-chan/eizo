@@ -17,9 +17,9 @@ function actionsFor(page, state, folder) {
   const actions = [], phase = state.phase;
   const add = (name, label, primary = false) => actions.push({name,label,primary});
   if (phase === 'ready') {
-    add('save', folder && state.folderPermission ? '許可して保存' : '保存', true);
-    if (state.output?.raw) add('raw','元のTSを保存');
-    add('discard','破棄');
+    add('save', folder && state.folderPermission ? '許可して保存' : state.tsFallback ? 'TSで保存' : '保存', true);
+    if (state.output?.raw && !state.tsFallback) add('raw','元のTSを保存');
+    add('discard',state.tsFallback === 'ask' ? '保存しない' : '破棄');
   } else if (phase === 'fetching' || phase === 'recording') {
     if (phase === 'recording' || state.live) add('stop', phase === 'recording' ? '録画を停止' : '取得を停止', true);
     add('cancel','中止');
@@ -130,7 +130,7 @@ export function createQueueList(list, {link, meter, act}) {
     ui.badge.dataset.state = permission ? 'permission' : phase;
     ui.bar.hidden = !moving; if (moving) meter(ui.bar,state.progress);
     const explain = ['failed','mergeFailed','interrupted','permission','updateRetry'].includes(phase) ||
-      phase === 'ready' && (permission || state.output?.interruption || /失敗|保存できません|キャンセル|中断/.test(state.text));
+      phase === 'ready' && (permission || state.tsFallback || state.output?.interruption || /失敗|保存できません|キャンセル|中断/.test(state.text));
     let note = explain ? mp4StatusText(state) : '';
     if (!note && state.destinationName && ['saveQueued','saving','saved'].includes(phase)) note = '保存先 · ' + state.destinationName;
     if (!note && state.workerTab != null) note = 'この取得を再開した一覧タブを開いたままにしてください。';

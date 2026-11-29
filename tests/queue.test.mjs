@@ -1,7 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { detachedState, handleQueueRequest, keepsPlace, pageId, readEntry, recoverManagerState, writeState } from '../extension/queue.mjs';
-import { mp4StatusText } from '../extension/mp4-merge-error.mjs';
+import { detachedState, handleQueueRequest, keepsPlace, pageId, readEntry, recoverManagerState, tsFallbackKey, tsFallbackMode, writeState } from '../extension/queue.mjs';
+import { Mp4MergeError, mp4StatusText } from '../extension/mp4-merge-error.mjs';
+import { tsConversionFailure } from '../extension/queue-transfer.mjs';
+
+test('only a media error during TS conversion can start fallback', () => {
+  const ts = {raw:true}, why = '区間の再生時刻を読み取れませんでした。', media = new Mp4MergeError(why);
+  assert.equal(tsConversionFailure(ts,'mp4',media),why);
+  for (const error of [new DOMException('full','QuotaExceededError'),new DOMException('stop','AbortError'),new Error('writer failed')]) {
+    assert.equal(tsConversionFailure(ts,'mp4',error),'');
+  }
+  assert.equal(tsConversionFailure(ts,'ts',media),'');
+  assert.equal(tsConversionFailure({raw:false},'mp4',media),'');
+  assert.notEqual(tsFallbackKey(true),tsFallbackKey(false));
+  assert.deepEqual([undefined,true,'other','ask','auto'].map(tsFallbackMode),['stop','stop','stop','ask','auto']);
+});
 
 test('an earlier module mismatch shows the available recovery action without changing the job', () => {
   const raw = "The requested module './mp4.mjs' does not provide an export named 'Mp4MergeError'";

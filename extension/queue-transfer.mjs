@@ -35,6 +35,25 @@ export async function finishMergeFailure(run, error, omittedRanges, writeState) 
   return true;
 }
 
+// A converter from a tab opened before 1.6.22 can still throw the old, untyped message.
+export function tsConversionFailure(output, ext, error) {
+  if (!output?.raw || ext !== 'mp4') return '';
+  if (error instanceof Mp4MergeError) return error.message;
+  if (error?.name === 'Error' && error.message === 'このTSの映像・音声をMP4にまとめられません。「元のTSを保存」で取得済みの動画を保存できます。') {
+    return '取得したTSをMP4にまとめられませんでした。';
+  }
+  return '';
+}
+
+export async function settleTsFailure(run, ready, reason, mode, writeState) {
+  if (mode === 'ask') {
+    await writeState({...ready,phase:'ready',tsFallback:'ask',output:{...ready.output,extension:'ts'},
+      text:'MP4の保存に失敗しました。' + reason + ' 元のTSを保存しますか？',progress:null});
+  } else if (await writeState({phase:'mergeFailed',tsFallback:'stop',text:reason,progress:null})) {
+    await dropFiles(run).catch(() => {});
+  }
+}
+
 async function direct(job, writer, signal, report, authorize) {
   await authorize([job.url]);
   const response = await fetch(job.url, { credentials: 'omit', referrerPolicy: 'no-referrer', signal });

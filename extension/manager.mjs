@@ -5,7 +5,7 @@ import { acquireRun } from './acquire-run.mjs';
 import { openSourceChoices } from './jobs.mjs';
 import { createFolderControls } from './manager-folders.mjs';
 import { createQueueList, queueGroup } from './manager-list.mjs';
-import { allEntries, detachedState, gapPreferenceKey, listWorkerKey, managerSender, needsSourceTab, omissionText, pagePrefix, phaseLabel, readEntry, readGapPreference, recoverManagerState, sendQueue, sourceTabHint, statusPrefix, writeState } from './queue.mjs';
+import { allEntries, detachedState, gapPreferenceKey, listWorkerKey, managerSender, needsSourceTab, omissionText, pagePrefix, phaseLabel, readEntry, readGapPreference, readTsFallback, recoverManagerState, sendQueue, sourceTabHint, statusPrefix, tsFallbackKey, tsFallbackMode, writeState } from './queue.mjs';
 import { exportMedia, exportName, finishMergeFailure, sizeLabel } from './queue-transfer.mjs';
 import { cleanQueueFiles, dropFiles, releaseManager, runLock } from './queue-files.mjs';
 import { recordFormats } from './recording.mjs';
@@ -16,6 +16,13 @@ const id = new URLSearchParams(location.search).get('q');
 const tab = await chrome.tabs.getCurrent();
 const gapKey = gapPreferenceKey(tab.incognito);
 const gapSetting = $('allow-gaps');
+const tsKey = tsFallbackKey(tab.incognito), tsSetting = $('ts-fallback');
+tsSetting.onchange = async () => {
+  tsSetting.disabled = true;
+  try { await chrome.storage.local.set({[tsKey]:tsSetting.value}); }
+  catch (error) { notice(error); tsSetting.value = await readTsFallback(tab.incognito).catch(() => 'stop'); }
+  finally { tsSetting.disabled = false; }
+};
 gapSetting.onchange = async () => {
   gapSetting.disabled = true;
   try { await chrome.storage.local.set({[gapKey]:gapSetting.checked}); }
@@ -50,6 +57,7 @@ function notice(error) {
   $('notice').hidden = false;
 }
 function saveLabel() {
+  if (state?.phase === 'ready' && state.tsFallback && !state.folderPermission) return 'TSで保存';
   return !preferredFolder ? '保存' : state?.phase === 'ready' && state.folderPermission ? '保存先を再許可して保存' : '保存して閉じる';
 }
 async function saveWaiting() {
@@ -80,8 +88,8 @@ function meter(bar, value) {
 function showActions(...ids) {
   for (const el of document.querySelector('.actions').children) el.hidden = !ids.includes(el.id);
 }
-function engineAction(action, raw = false) {
-  return chrome.runtime.sendMessage({op:'engine-action',id,run:current.run,action,raw}).then(reply => {
+function engineAction(action, raw = false, tsDecision = state?.tsFallback === 'ask') {
+  return chrome.runtime.sendMessage({op:'engine-action',id,run:current.run,action,raw,tsDecision}).then(reply => {
     if (reply?.error) throw new Error(reply.error);
   });
 }
@@ -90,6 +98,7 @@ function renderCurrent() {
   const phase = state.phase, output = state.output, job = current.job;
   const folderBlocked = phase === 'ready' && state.folderPermission && preferredFolder;
   $('save').textContent = saveLabel();
+  $('discard').textContent = state.tsFallback === 'ask' ? '保存しない' : '保存待ちを破棄';
   $('current').hidden = false;
   $('all').hidden = false;
   $('heading').textContent = 'ダウンロードキュー';
@@ -119,7 +128,7 @@ function renderCurrent() {
   });
   const recovery = state.sourceProblem && Number.isInteger(job.tabId) ? ['rescan','capture'] : [];
   if (current.owner !== tab.id) { showActions('owner'); return; }
-  if (phase === 'ready') showActions('save', ...(output?.raw ? ['raw'] : []), 'discard');
+  if (phase === 'ready') showActions('save', ...(output?.raw && !state.tsFallback ? ['raw'] : []), 'discard');
   else if (phase === 'reader' || phase === 'method') showActions('retry', 'cancel');
   else if (phase === 'permission') showActions('grant', 'cancel');
   else if (phase === 'setup') showActions('format-label', 'record', 'show', 'cancel');
@@ -296,7 +305,7 @@ async function listAction(action, entry, format) {
     if (!await sendQueue('queue-close-source',key)) throw new Error('元タブが別のページに変わったか、取得に使用中です。');
     return;
   }
-  if (action === 'discard' && !confirm('「' + page.title + '」の取得済み動画を破棄しますか？')) return;
+  if (action === 'discard' && s.tsFallback !== 'ask' && !confirm('「' + page.title + '」の取得済み動画を破棄しますか？')) return;
   if (action === 'grant' && (!s.permission || !await chrome.permissions.request(s.permission))) throw new Error('取得に必要な許可がありません。');
   const exportAction = ['save','raw','discard'].includes(action);
   const raw = action === 'raw';
@@ -306,7 +315,7 @@ async function listAction(action, entry, format) {
   }
   let ok;
   if (exportAction || page.runner === 'engine' || s.backgroundSave) {
-    const reply = await chrome.runtime.sendMessage({op:'list-action',...key,phase:s.phase,action:action === 'grant' ? 'retry' : action,raw});
+    const reply = await chrome.runtime.sendMessage({op:'list-action',...key,phase:s.phase,action:action === 'grant' ? 'retry' : action,raw,tsDecision:s.tsFallback === 'ask'});
     if (reply?.error) throw new Error(reply.error);
     ok = reply?.value;
   } else ok = await tabCommand(action,entry,format);
@@ -316,11 +325,12 @@ async function listAction(action, entry, format) {
 async function save(raw) {
   if (operation || state?.phase !== 'ready' || current.owner !== tab.id) return;
   if (preferredFolder) {
-    const reauthorizing = state.folderPermission;
+    const reauthorizing = state.folderPermission, tsDecision = state.tsFallback === 'ask';
     await authorizeFolder();
-    return reauthorizing && !raw ? saveWaiting() : engineAction('save-folder',raw);
+    return reauthorizing && !raw && !tsDecision ? saveWaiting() : engineAction('save-folder',raw,tsDecision);
   }
-  if (current.runner === 'engine') return engineAction('save', raw);
+  // Finish the TS conversion before asking for a filename, so a failed MP4 never opens a save dialog.
+  if (current.runner === 'engine' || state.output?.raw) return engineAction('save', raw);
   const page = current, ready = state;
   const ext = raw ? 'ts' : ready.output.extension;
   const filename = exportName(page,ready.output,ext);
@@ -409,8 +419,8 @@ $('show').onclick = () => chrome.tabs.update(current.job.tabId, { active: true }
 $('rescan').onclick = () => openSourceChoices(current.job, 'recover').catch(notice);
 $('capture').onclick = () => openSourceChoices(current.job, 'capture').catch(notice);
 $('discard').onclick = async () => {
-  if (operation || state.phase !== 'ready' || !confirm('取得済みの動画を破棄しますか？')) return;
-  if (current.runner === 'engine') { await engineAction('discard').catch(notice); return; }
+  if (operation || state.phase !== 'ready' || (state.tsFallback !== 'ask' && !confirm('取得済みの動画を破棄しますか？'))) return;
+  if (current.runner === 'engine' || state.tsFallback === 'ask') { await engineAction('discard').catch(notice); return; }
   const run = current.run;
   try {
     await navigator.locks.request(runLock(run), async () => {
@@ -469,6 +479,7 @@ function applyChanges(changes) {
 }
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes[gapKey]) gapSetting.checked = changes[gapKey].newValue !== false;
+  if (area === 'local' && changes[tsKey]) tsSetting.value = tsFallbackMode(changes[tsKey].newValue);
   if (area !== 'session') return;
   if (loading) initialChanges.push(changes); else applyChanges(changes);
 });
@@ -480,6 +491,8 @@ addEventListener('pagehide', () => {
   for (const job of listRuns.values()) job.controller.abort();
 });
 try { gapSetting.checked = await readGapPreference(tab.incognito); gapSetting.disabled = false; }
+catch (error) { notice(error); }
+try { tsSetting.value = await readTsFallback(tab.incognito); tsSetting.disabled = false; }
 catch (error) { notice(error); }
 await releaseManager(tab.id,id).catch(notice);
 void cleanQueueFiles().catch(() => {});

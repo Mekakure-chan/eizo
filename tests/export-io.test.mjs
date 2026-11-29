@@ -63,12 +63,28 @@ test('TS export reads one continuous stream and flushes exactly at all HLS bound
 
 test('invalid or incomplete TS boundaries cannot produce a successful export',async () => {
   for (const boundaries of [[],[0,ts.length],[2632,2632,ts.length],[ts.length-188],[ts.length+188]]) {
-    await assert.rejects(exportTsAsMp4(new Blob([ts]),boundaries,1.5,{write(){}},new AbortController().signal,()=>{}));
+    await assert.rejects(exportTsAsMp4(new Blob([ts]),boundaries,1.5,{write(){}},new AbortController().signal,()=>{}),
+      {name:'Mp4MergeError',message:/区間.*(長さ|範囲|記録)/});
   }
   const controller=new AbortController(), written=[];
   await assert.rejects(exportTsAsMp4(fileWithChunks(ts,ts.length,{opened:0}),ends,1.5,{write:p=>written.push(p)},
     controller.signal,()=>controller.abort()),{name:'AbortError'});
   assert.equal(written.length,2,'only the first segment and its initialization may have been written');
+});
+
+test('TS conversion identifies the unreadable segment separately from a change of track format',async () => {
+  const video = await readFile(new URL('./fixtures/video-only.ts',import.meta.url));
+  const nullPacket = new Uint8Array(188).fill(0xff);
+  nullPacket.set([0x47,0x1f,0xff,0x10]);
+  for (const [last,reason] of [[nullPacket,/映像も音声も読み取れませんでした/],[ts.subarray(0,ends[0]),/構成|形式/]]) {
+    const file = new Blob([video,last]);
+    await assert.rejects(exportTsAsMp4(file,[video.length,file.size],3,{write(){}},new AbortController().signal,()=>{}),error => {
+      assert.equal(error.name,'Mp4MergeError');
+      assert.match(error.message,/2\/2 区間目/);
+      assert.match(error.message,reason);
+      return true;
+    });
+  }
 });
 
 for (const [kind, count] of [['video',15],['audio',72]]) {

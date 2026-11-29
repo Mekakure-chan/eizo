@@ -7,7 +7,7 @@ import { getSaveFolder, registerSaveFolder, removeSaveFolder, selectSaveFolder }
 import { originalTarget } from './queue-player.mjs';
 import { hlsFetchFor } from './page-request.mjs';
 import { allEntries, finishFolderCheck, handleQueueRequest, managerSender, matchesFolderCheck, omissionText, phaseLabel, readEntry, readGapPreference,
-  reconcileUpdateFailure, recoverBackgroundRun, sourceTabHint, statusPrefix, unownedTabAcquisition, writeRunState, writeState } from './queue.mjs';
+  readTsFallback, reconcileUpdateFailure, recoverBackgroundRun, sourceTabHint, statusPrefix, unownedTabAcquisition, writeRunState, writeState } from './queue.mjs';
 import { blocksUpdateRetry, isAcquisitionUpdateFailure, isUpdateModuleError } from './update-retry.mjs';
 
 const engineUrl = chrome.runtime.getURL('engine.html');
@@ -48,9 +48,13 @@ const scriptId = run => 'evs-player-' + run;
 
 // Called with the lifecycle lock, including when replacing an idle engine after an update.
 async function sendCommand(page, action, raw, requireRunning, folderCheck) {
+  let tsMode;
   if (folderCheck) {
     const current = await readEntry(page.id);
     if (current.page?.run !== page.run || !matchesFolderCheck(current.state,folderCheck)) return false;
+    if (!raw && current.state.output?.raw && current.state.output.extension === 'mp4' && ['save','save-folder'].includes(action)) {
+      tsMode = await readTsFallback(page.incognito);
+    }
   }
   const exists = await activeDocument();
   if (requireRunning && !exists) return false;
@@ -58,7 +62,7 @@ async function sendCommand(page, action, raw, requireRunning, folderCheck) {
     await chrome.offscreen.createDocument({url:'engine.html', reasons:['IFRAME_SCRIPTING','BLOBS'],
       justification:'元のタブに進捗を表示し、HLSや動画ファイルの取得と保存をバックグラウンドで続けます。'});
   }
-  const reply = await messageEngine({action,page,raw,requireRunning,folderCheck});
+  const reply = await messageEngine({action,page,raw,requireRunning,folderCheck,tsMode});
   if (reply == null) await retireIdleEngine();
   if (!reply?.ok) throw new Error(reply?.error || 'バックグラウンドの取得処理を開始できません。');
   // Earlier engines acknowledged every action, even ones they silently ignored.
@@ -106,7 +110,7 @@ async function sendView(page, state) {
       hint = 'ダウンロード一覧で「自動保存を許可」を押してください。このタブは閉じられます。';
     } else {
       const later = 'このタブを閉じても「ダウンロード一覧」から保存できます。';
-      hint = (state.output?.interruption || state.text?.startsWith('保存')) && hint ? hint + ' ' + later : later;
+      hint = (state.tsFallback || state.output?.interruption || state.text?.startsWith('保存')) && hint ? hint + ' ' + later : later;
     }
     const omitted = omissionText(state,1);
     if (omitted) hint += ' ' + omitted;
@@ -114,7 +118,7 @@ async function sendView(page, state) {
   if (phase === 'saveQueued') hint += ' このタブを閉じても順番待ちは続きます。';
   if (phase === 'saving' && !['choosing','preparing'].includes(state.saveStage)) hint += ' このタブを閉じても保存は続きます。';
   await chrome.tabs.sendMessage(page.job.tabId, {op:'source-view', id:page.id, run:page.run, started:page.started, url:page.sourceUrl,
-    phase, caption, hint, progress:state.progress, progressAt:state.progressAt, partial:!!state.output?.interruption, folderPermission:!!state.folderPermission,
+    phase, caption, hint, tsFallback:state.tsFallback, progress:state.progress, progressAt:state.progressAt, partial:!!state.output?.interruption, folderPermission:!!state.folderPermission,
     live:!!state.live, saveStage:state.saveStage, sourceProblem:!!state.sourceProblem, canSkip:!!state.canSkip, inlineSave:true}, {documentId:page.job.sourceDoc});
 }
 
@@ -137,7 +141,7 @@ async function recover(page, state) {
       await chrome.storage.session.remove(key);
       if (item?.state === 'complete') {
         await clearSpool().catch(() => {});
-        return {run:page.run,phase:'saved',text:'動画を保存しました。',progress:null,
+        return {run:page.run,phase:'saved',text:'動画を保存しました。',progress:null,...(state.tsFallback ? {tsFallback:state.tsFallback} : {}),
           ...(state.output?.omittedRanges ? {output:state.output} : {})};
       }
     }
@@ -175,7 +179,7 @@ function saveReadyToFolder(id, run, selectionChanged = false, folderCheck) {
 
 async function startFolderSave(id, run, folderCheck) {
   const {page,state} = await readEntry(id);
-  if (!page || page.run !== run || !matchesFolderCheck(state,folderCheck) || page.incognito !== !!chrome.extension.inIncognitoContext) return;
+  if (!page || page.run !== run || !matchesFolderCheck(state,folderCheck) || state.tsFallback === 'ask' || page.incognito !== !!chrome.extension.inIncognitoContext) return;
   let message;
   try {
     if (await getSaveFolder(page.incognito ? 'private' : 'normal')) {
@@ -266,7 +270,7 @@ async function checkUpdateRetries(foundFailure = false) {
 }
 
 async function saveWaitingInScope(incognito, permissionOnly = false) {
-  const waiting = (await allEntries(incognito)).filter(({state}) => state?.phase === 'ready' && (!permissionOnly || state.folderPermission));
+  const waiting = (await allEntries(incognito)).filter(({state}) => state?.phase === 'ready' && state.tsFallback !== 'ask' && (!permissionOnly || state.folderPermission));
   if (await getSaveFolder(incognito ? 'private' : 'normal')) {
     await Promise.all(waiting.map(({page}) => saveReadyToFolder(page.id,page.run,true)));
   } else {
@@ -384,7 +388,10 @@ async function action(msg, sender) {
   const allowed = { save:['ready'], 'save-folder':['ready'], stop:['fetching'], cancel:['fetching','saveQueued','saving','permission','reader','method'], retry:['failed','interrupted','canceled','permission','reader','method'], 'skip-gaps':['failed'], discard:['ready'] };
   if (msg.action === 'skip-gaps' && (!state.canSkip || page.job.kind !== 'hls')) return false;
   if (msg.action === 'cancel' && state.phase === 'saving' && state.saveStage === 'committing') return false;
-  if (!allowed[msg.action]?.includes(state.phase) || (source && !['save','stop','retry','skip-gaps'].includes(msg.action))) return false;
+  const declineTs = msg.action === 'discard' && state.tsFallback === 'ask';
+  // A delayed click on the previous MP4 save cannot accept (or decline) a new TS prompt.
+  if (['save','save-folder','discard'].includes(msg.action) && (msg.tsDecision === true) !== (state.tsFallback === 'ask')) return false;
+  if (!allowed[msg.action]?.includes(state.phase) || (source && !declineTs && !['save','stop','retry','skip-gaps'].includes(msg.action))) return false;
   if (['stop','cancel'].includes(msg.action) && ['fetching','saveQueued','saving'].includes(state.phase)) {
     if (await command(page, msg.action, false, true)) return true;
     if (msg.action === 'cancel' && state.phase === 'saving') {
@@ -393,7 +400,7 @@ async function action(msg, sender) {
     }
     return recoverBackgroundRun(page.id, page.run, page.incognito, inlineEngine);
   }
-  const folderCheck = ['save','save-folder'].includes(msg.action) ? folderCheckFor(state) : undefined;
+  const folderCheck = declineTs || ['save','save-folder'].includes(msg.action) ? folderCheckFor(state) : undefined;
   return command(page,msg.action,!source && !!msg.raw,false,folderCheck);
 }
 

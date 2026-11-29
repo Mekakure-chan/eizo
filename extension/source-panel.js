@@ -9,7 +9,7 @@
   globalThis.embeddedVideoSourcePanel = { get title() { return active?.title ?? document.title; } };
   function mount(view) {
     const originalUrl = location.href, run = view.run, id = view.id;
-    let originalTitle = document.title, appliedTitle, tabCaption, titleTimer, closed = false, terminalPhase;
+    let originalTitle = document.title, appliedTitle, tabCaption, titleTimer, closed = false, terminalPhase, askingForTs = false;
     const tabIndicator = globalThis.embeddedVideoTabIndicator();
     const host = document.createElement('div');
     host.setAttribute('data-embedded-video-download', '');
@@ -54,7 +54,7 @@
       el.onclick = async event => {
         if (!event.isTrusted || closed || location.href !== originalUrl || releaseIfDisconnected()) return;
         try {
-          const reply = await chrome.runtime.sendMessage({op:'source-action', id, run, action});
+          const reply = await chrome.runtime.sendMessage({op:'source-action', id, run, action, tsDecision:askingForTs});
           if (!closed && reply?.error) hint.textContent = reply.error;
         } catch {
           if (!closed && !releaseIfDisconnected()) hint.textContent = '映蔵と通信できませんでした。もう一度お試しください。';
@@ -64,6 +64,7 @@
       return el;
     }
     const save = button('保存', 'save'), stop = button('取得を停止', 'stop');
+    const declineTs = button('保存しない', 'discard');
     const rescan = button('配信を再検出', 'rescan');
     const retry = button('再取得', 'retry');
     const skip = button('欠損区間をスキップして再取得', 'skip-gaps');
@@ -143,6 +144,9 @@
         bar.hidden = !['fetching','saving'].includes(view.phase) || view.saveStage === 'choosing';
         if (Number.isFinite(view.progress)) bar.value = view.progress; else bar.removeAttribute('value');
         save.hidden = view.phase !== 'ready' || view.folderPermission;
+        save.textContent = view.tsFallback ? 'TSで保存' : '保存';
+        askingForTs = view.phase === 'ready' && view.tsFallback === 'ask';
+        declineTs.hidden = !askingForTs;
         retry.hidden = !['failed','interrupted'].includes(view.phase);
         skip.hidden = view.phase !== 'failed' || !view.canSkip;
         rescan.hidden = retry.hidden || !view.sourceProblem;

@@ -110,7 +110,7 @@
     probe.onload = () => { allowed = true; sync(); };
     probe.src = urls.active;
 
-    function show({phase, progressAt, saveStage, partial, folderPermission}, caption) {
+    function show({phase, progressAt, saveStage, partial, folderPermission, tsFallback}, caption) {
       clearTimeout(timer);
       if (phase === 'fetching') started = progressAt || started || Date.now(); else started = undefined;
       const remaining = started === undefined ? null : started + idleAfter - Date.now();
@@ -122,7 +122,8 @@
       if (remaining !== null) timer = setTimeout(() => paint('waiting', '進捗更新待ち'), remaining);
       if (phase === 'fetching' || phase === 'recording') paint('active');
       else if (phase === 'saving' && saveStage !== 'choosing') paint('writing');
-      else if (phase === 'ready' && !folderPermission) paint(partial ? 'waiting' : 'ready', partial ? '一部取得・保存待ち' : undefined);
+      else if (phase === 'ready' && tsFallback === 'ask') paint('waiting');
+      else if (phase === 'ready' && !folderPermission) paint(partial ? 'waiting' : 'ready', partial && !tsFallback ? '一部取得・保存待ち' : undefined);
       else if (phase === 'saved') paint('saved');
       else if (['failed','mergeFailed','interrupted'].includes(phase)) paint('error');
       else paint('waiting');

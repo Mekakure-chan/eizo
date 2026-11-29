@@ -5,6 +5,7 @@ import { testMergeFailure, testMissingAudio } from './merge-failure.mjs';
 import { testModuleUpdate } from './module-update.mjs';
 import { testDetectionNavigation, testQueueDeparture, testReadyQueueNavigation } from './navigation.mjs';
 import { testSourcePanelReload, testSourcePanelConnection } from './source-panel.mjs';
+import { serveTsFixture, testTsFallback, tsCases } from './ts-fallback.mjs';
 import { testSavedPlayback } from './mp4-playback.mjs';
 import { testUpdateRetry } from './update-retry.mjs';
 import { testRetryRecovery } from './retry-recovery.mjs';
@@ -72,6 +73,7 @@ chrome.runtime.onMessage.addListener((m,s,reply)=>{if(m?.destination==='hls-engi
  }
  reply({frames:document.querySelectorAll('iframe').length,video:!!window.partialVideoWritten,audio:!!window.partialAudioWritten});});\n(${holdTestExports.toString()})();\n(${loseFinishedReply.toString()})();`);
 const source = {};
+const tsFixture = await readFile(path.join(project,'tests','fixtures','video-only.ts'));
 for (const kind of ['video', 'audio']) {
   const file = await readFile(path.join(project, 'tests', 'fixtures', kind + '-fragments.mp4'));
   let pos = 0;
@@ -223,6 +225,7 @@ player = await serve('localhost', (req, res) => {
 });
 function watchPage(req, res) {
   const url = new URL(req.url, 'http://local.test'), mode = url.searchParams.get('case');
+  if (url.pathname.startsWith('/ts-fallback/')) return serveTsFixture(res,url.pathname,tsFixture);
   if (url.pathname.startsWith('/direct-body/')) return serveDirectBody(res,url.pathname,source.video);
   if (url.pathname.startsWith('/site-icons/')) {
     res.writeHead(200, {'Content-Type':'image/svg+xml'}).end('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="8" fill="hotpink"/><path d="M6 4v8l6-4z" fill="white"/></svg>');
@@ -396,12 +399,13 @@ try {
       await session.send('Browser.setDownloadBehavior',{behavior:'allow',downloadPath:downloads});
     }
   }
-  async function lastNative(expectedName) {
+  async function lastNative(expectedName, ext = 'mp4') {
     const last = await worker.evaluate(async () => (await chrome.downloads.search({orderBy:['-startTime'],limit:1}))[0]);
     assert.equal(last.state,'complete');
     assert.equal(path.dirname(last.filename).toLowerCase(),downloads.toLowerCase());
-    assert.equal(last.mime,'video/mp4','Chrome should identify the exported video format: ' + path.basename(last.filename));
-    assert.equal(path.extname(last.filename),'.mp4','Chrome should suggest a video filename');
+    // On Windows, Chrome can record text/plain for .ts. Its fixture checks the Blob's supplied type and the saved bytes.
+    if (ext === 'mp4') assert.equal(last.mime,'video/mp4','Chrome should identify the exported video format: ' + path.basename(last.filename));
+    assert.equal(path.extname(last.filename),'.'+ext,'Chrome should suggest a video filename');
     if (expectedName) assert.equal(path.basename(last.filename),expectedName);
     return readFile(last.filename);
   }
@@ -457,11 +461,14 @@ try {
   });
   const downloadCount = () => worker.evaluate(async () => (await chrome.downloads.search({})).length);
   const cases = process.env.HLS_TEST_CASES?.split(',') || ['playback','moduleupdate','updateretry','retryengine','retrychoice','retrysavehandoff','retryadmission','retrycancelsave','listprogress','listfilters','directinline','directpermission','slowpanel','cleanupretry','queuerecovery','fragmentcheck','segment403','gapauto637','missingtrack','shortsound',...qualityModes,...damagedModes,'listlive','listfiles','listowner','listnative','listcapture','savelimit','wildcard','exact','private','framed','framedlegacy','parallel','latefolder','repeatname','nativefilename','observedfilename','cancelpicker','singlelive','partialicon','framedoff','topplayer','livestopinline','off','denied','frameddenied','ownerclosed','manual','live','publicframed', ...midTransfer,'preset','fileintegrity','nativefirst','folderpresets',
-    'detectroute','queueleave','queueclose','queuereload','readyroute','folderreply',...lostReplyCases,'pickerabort','directbody','panelconnection','panelreload'];
+    'detectroute','queueleave','queueclose','queuereload','readyroute','folderreply',...lostReplyCases,'pickerabort','directbody',...tsCases,'panelconnection','panelreload'];
   for (const mode of cases) {
     if (mode === 'playback') { await testSavedPlayback(context,base); continue; }
     if (mode === 'moduleupdate') { await testModuleUpdate({context,base,cdn,project,extension}); continue; }
     await worker.evaluate(seedFolderSetting);
+    if (tsCases.includes(mode)) {
+      await testTsFallback({mode,context,base,top,worker,until,startFromToolbar,panelView,clickPanel,nextQueue,bytes:tsFixture,useChromeFilename,lastNative,downloadCount}); continue;
+    }
     if (mode === 'panelconnection') {
       await testSourcePanelConnection({context,top,worker,startFromToolbar,panelView,until}); continue;
     }

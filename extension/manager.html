@@ -47,6 +47,13 @@
       </div>
       <details id="manage-folders" hidden><summary>登録先を管理</summary><div id="registered-folders"></div></details>
       <p id="folder-feedback" role="status"></p>
+      <label class="gap-setting">TSをMP4にできないとき
+        <select id="ts-fallback" disabled>
+          <option value="stop">失敗として終了（既定）</option>
+          <option value="ask">TSで保存するか確認</option>
+          <option value="auto">自動でTS保存</option>
+        </select>
+      </label>
     </section>
     <section id="collection" hidden>
       <div class="section-title"><h2 id="list-title">元ページ別のキュー</h2><span id="list-count"></span></div>
