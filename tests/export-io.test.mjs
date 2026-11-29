@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
 import test from 'node:test';
+import { changedArchives, shiftTimestamps } from './ts-changes.mjs';
 import { exportTsAsMp4 } from '../extension/mp4.mjs';
 import { checkMp4FileDuration } from '../extension/mp4-duration.mjs';
 import { prepareGappedMp4 } from '../extension/gapped-mp4.mjs';
@@ -136,28 +137,6 @@ test('a short TS payload cannot be reported as a full length MP4 by setting its 
     {name:'Mp4MergeError',message:/0:36/});
 });
 
-// Shift only the 90 kHz PTS/DTS in PES headers, preserving the original samples.
-function shiftTimestamps(bytes, delta) {
-  const block = bytes.slice();
-  for (let at=0; at<block.length; at+=188) {
-    if (!(block[at+1] & 64) || !(block[at+3] & 16)) continue;
-    const pes = at + 4 + ((block[at+3] & 32) ? block[at+4]+1 : 0);
-    if (block[pes] || block[pes+1] || block[pes+2] !== 1 || !(block[pes+7] & 128)) continue;
-    const stamps = (block[pes+7] & 64) ? 2 : 1;
-    for (let j=0; j<stamps; j++) {
-      const p = pes + 9 + 5*j;
-      const time = (block[p] & 14)*2**29 + block[p+1]*2**22 + (block[p+2] >> 1)*2**15 +
-        block[p+3]*128 + (block[p+4] >> 1) + delta;
-      block[p] = (block[p]&0xf1) | ((Math.floor(time/2**30)&7)<<1);
-      block[p+1] = Math.floor(time/2**22)&255;
-      block[p+2] = ((Math.floor(time/2**15)&127)<<1)|1;
-      block[p+3] = Math.floor(time/128)&255;
-      block[p+4] = ((time&127)<<1)|1;
-    }
-  }
-  return block;
-}
-
 test('overlapping but increasing TS clocks cannot conceal a substantially short output timeline', async () => {
   // The same closed GOP advances just 0.1 s per 0.5 s segment.
   const blocks = Array.from({length:24},(_,i) => shiftTimestamps(ts.subarray(0,ends[0]),i*9000));
@@ -178,8 +157,8 @@ test('small AAC alignment offsets across an 18-minute TS do not count as a singl
   await exportTsAsMp4(file,boundaries,18*60,{write(){}},new AbortController().signal,()=>{});
 });
 
-test('a seekable TS export puts an index before the payload with correct byte ranges and times', async () => {
-  const bytes = Buffer.alloc(32768);
+async function indexedMovie(blocks, duration) {
+  const bytes = Buffer.alloc(blocks.reduce((count, block) => count + block.length, 65536));
   let pos = 0, size = 0;
   const writer = {
     seek(offset) { pos = offset; },
@@ -188,7 +167,13 @@ test('a seekable TS export puts an index before the payload with correct byte ra
       bytes.set(chunk,pos); pos += chunk.length; size = Math.max(size,pos);
     }
   };
-  await exportTsAsMp4(new Blob([ts]),ends,1.5,writer,new AbortController().signal,()=>{});
+  let end = 0;
+  await exportTsAsMp4(new Blob(blocks),blocks.map(block => end += block.length),duration,writer,new AbortController().signal,()=>{});
+  return bytes.subarray(0,size);
+}
+
+test('a seekable TS export puts an index before the payload with correct byte ranges and times', async () => {
+  const bytes = await indexedMovie([ts.subarray(0,ends[0]),ts.subarray(ends[0],ends[1]),ts.subarray(ends[1])],1.5);
   const start = bytes.indexOf('sidx') - 4;
   assert.ok(start > 0 && start < bytes.indexOf('mdat'), 'players can read the seek table in the initial range');
   assert.equal(bytes[start+8],1);
@@ -203,7 +188,79 @@ test('a seekable TS export puts an index before the payload with correct byte ra
     assert.equal(bytes.readUInt32BE(entry+4),45000);
     target += bytes.readUInt32BE(entry);
   }
-  assert.equal(target,size);
+  assert.equal(target,bytes.length);
+});
+
+test('a resolution switch at segment six keeps every sample and selects the correct description when the old size returns', async () => {
+  const blocks = changedArchives.tschange.map(part => part.data);
+  const bytes = await indexedMovie(blocks,3.5);
+  const {probe,Transmuxer} = globalThis.muxjs, find = probe.findBox;
+  const source = new Transmuxer({remux:true}), samples = [];
+  source.on('data',event => samples.push(...find(event.data,['mdat']).map(part => Buffer.from(part))));
+  for (const block of blocks) { source.push(block); source.flush(); }
+  source.dispose();
+  assert.deepEqual(Array.from(find(bytes,['mdat']),part => Buffer.from(part)),samples);
+  const video = probe.tracks(bytes).findIndex(track => track.type === 'video');
+  const desc = find(bytes,['moov','trak','mdia','minf','stbl','stsd'])[video];
+  const view = b => new DataView(b.buffer,b.byteOffset,b.byteLength);
+  assert.equal(view(desc).getUint32(4),2);
+  assert.deepEqual(Array.from(find(desc.subarray(8),['avc1']),entry => [view(entry).getUint16(24),view(entry).getUint16(26)]),[[32,32],[64,48]]);
+  const id = probe.tracks(bytes)[video].id;
+  assert.deepEqual([...find(bytes,['moof','traf','tfhd'])].filter(b => view(b).getUint32(4) === id).map(b => view(b).getUint32(8)),[1,1,1,1,1,2,1]);
+});
+
+test('an initially video-only programme can introduce audio at segment six without moving that audio to the beginning', async () => {
+  const blocks = changedArchives.tslateaudio.map(part => part.data);
+  const bytes = await indexedMovie(blocks,9);
+  const input = new Input({formats:[MP4],source:new BlobSource(new Blob([bytes]))});
+  try {
+    for (const [kind,expected,start] of [['video',90,0],['audio',72,7.5]]) {
+      const track = kind === 'video' ? await input.getPrimaryVideoTrack() : await input.getPrimaryAudioTrack();
+      const packets = [];
+      for await (const packet of new EncodedPacketSink(track).packets()) packets.push(packet);
+      assert.equal(packets.length,expected);
+      assert.ok(Math.abs(packets[0].timestamp - start) < .03);
+      assert.ok(Math.abs(packets.at(-1).timestamp + packets.at(-1).duration - 9) < .06);
+    }
+  } finally { input.dispose(); }
+});
+
+test('a change of AAC sample rate cannot produce a nominally saved MP4 with the wrong pitch', async () => {
+  const source = await readFile(new URL('./fixtures/blue-tone-44100.ts',import.meta.url));
+  const blocks = changedArchives.tschange.map(part => part.data);
+  blocks[5] = shiftTimestamps(source,5*45000);
+  await assert.rejects(indexedMovie(blocks,3.5),{name:'Mp4MergeError',message:/6\/7 区間目.*48000 Hz.*44100 Hz/});
+});
+
+test('adding audio after five identical TS clock resets does not overlap the previous video segment', async () => {
+  const silent = await readFile(new URL('./fixtures/video-only.ts',import.meta.url));
+  const bytes = await indexedMovie([...Array(5).fill(silent),ts],9);
+  const input = new Input({formats:[MP4],source:new BlobSource(new Blob([bytes]))});
+  try {
+    for (const track of await input.getTracks()) {
+      const packets = [];
+      for await (const packet of new EncodedPacketSink(track).packets()) packets.push(packet);
+      assert.ok(Math.abs(packets.at(-1).timestamp + packets.at(-1).duration - 9) < .06);
+      if (track.type === 'audio') assert.ok(Math.abs(packets[0].timestamp - 7.5) < .03);
+    }
+  } finally { input.dispose(); }
+});
+
+test('adding audio and changing dimensions together retains the initial video display size', async () => {
+  const blue = await readFile(new URL('./fixtures/blue-64x48.ts',import.meta.url));
+  const lead = changedArchives.tslateaudio.slice(0,5).map(part=>part.data);
+  const bytes = await indexedMovie([...lead,shiftTimestamps(blue,5*135000)],8);
+  const {tracks,findBox} = globalThis.muxjs.probe;
+  const video = tracks(bytes).findIndex(track => track.type === 'video');
+  const tkhd = findBox(bytes,['moov','trak','tkhd'])[video];
+  const size = new DataView(tkhd.buffer,tkhd.byteOffset+tkhd.length-8,8);
+  assert.deepEqual([size.getUint32(0)/65536,size.getUint32(4)/65536],[32,32]);
+});
+
+test('cancelling during the last MP4 header write still cancels the export', async () => {
+  const controller = new AbortController();
+  const writer = {seek(){},write(chunk) { if (chunk.type === 'write' && chunk.position === 0) controller.abort(); }};
+  await assert.rejects(exportTsAsMp4(new Blob([ts]),ends,1.5,writer,controller.signal,()=>{}),{name:'AbortError'});
 });
 
 const mp4Fixture = name => readFile(new URL('./fixtures/' + name,import.meta.url));

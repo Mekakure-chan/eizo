@@ -1,6 +1,7 @@
 import { writeMediaBlocks } from './media.mjs';
 import { TrackTime } from './mp4-track-time.mjs';
 import { Mp4MergeError } from './mp4-merge-error.mjs';
+import { TsDescriptions } from './mp4-descriptions.mjs';
 
 // Keep the public names used by already shipped queues.
 export { Mp4MergeError, classifyMergeError } from './mp4-merge-error.mjs';
@@ -25,39 +26,59 @@ function finalizeHeader(bytes, seconds, find) {
 // mux.js reports both clocks in 90 kHz ticks, even when the AAC track uses a different timescale.
 function tsTimeline(muxer) {
   const timing = new Map(), tracks = new Map();
-  let offset = 0;
+  let offset = 0, elapsed = 0, origin;
   for (const kind of ['video', 'audio']) {
     muxer.on(kind + 'SegmentTimingInfo', value => timing.set(kind, value));
   }
   return {
     advance(part) {
       if (!timing.size) throw new Mp4MergeError(part + 'の再生時刻を読み取れませんでした。');
+      const continuing = [...timing].filter(([kind]) => tracks.has(kind));
+      const joining = continuing.length > 0 && continuing.length < timing.size;
+      const earliest = Math.min(...[...timing.values()].map(t => t.start.dts));
+      if (joining) {
+        const prior = continuing[0][1];
+        for (const [kind,t] of timing) {
+          if (!tracks.has(kind) && (t.start.dts < prior.start.dts-180000 || t.start.dts > prior.end.dts+180000)) {
+            throw new Mp4MergeError(part + 'で加わった映像・音声の開始時刻がほかのトラックと一致しません。');
+          }
+        }
+      }
       const rewinds = [];
       for (const [kind, {start, end, prependedContentDuration}] of timing) {
         if (!(end.dts > start.dts)) throw new Mp4MergeError(part + 'の終了時刻が開始時刻より後になっていません。');
         const last = tracks.get(kind);
-        if (last && start.dts + (prependedContentDuration || 0) <= last.start) {
+        // At a reset, a new AAC track can precede the first video frame by one audio packet.
+        if (last && joining && earliest <= last.start && start.dts + offset < last.end) {
+          rewinds.push(last.end - earliest);
+        } else if (last && start.dts + (prependedContentDuration || 0) <= last.start) {
           rewinds.push(last.end - start.dts);
         }
       }
       if (rewinds.length) {
-        if (rewinds.length !== timing.size) throw new Mp4MergeError(part + 'で映像と音声の時刻が別々に巻き戻ったため、同期を確認できません。');
+        if (rewinds.length !== continuing.length) throw new Mp4MergeError(part + 'で映像と音声の時刻が別々に巻き戻ったため、同期を確認できません。');
         // Move both tracks together, preserving their relative start and every compressed sample.
         offset = Math.max(...rewinds);
       }
-      for (const [kind, {start, end}] of timing) {
-        const time = tracks.get(kind)?.time ?? new TrackTime();
-        time.add((start.dts + offset) / 90000, (end.dts - start.dts) / 90000);
-        tracks.set(kind, {start:start.dts, end:end.dts + offset, time});
-      }
       const primary = timing.get('video') || timing.get('audio');
+      origin ??= (primary.start.dts + offset) / 90000;
+      for (const [kind, {start, end}] of timing) {
+        const at = (start.dts + offset) / 90000;
+        // Credit a late track only for the verified media before its first sample.
+        const track = tracks.get(kind) ?? {time:new TrackTime(), lead:Math.min(elapsed,Math.max(0,at-origin))};
+        track.time.add(at, (end.dts - start.dts) / 90000);
+        track.start = start.dts;
+        track.end = end.dts + offset;
+        tracks.set(kind,track);
+      }
+      elapsed += (primary.end.dts - primary.start.dts) / 90000;
       const start = Math.round(primary.start.pts + offset);
       timing.clear();
       return {offset, start, end:start + Math.round(primary.end.dts - primary.start.dts)};
     },
     verify(duration) {
       for (const [kind, track] of tracks) {
-        track.time.verify(kind === 'video' ? '映像' : '音声', duration);
+        track.time.verify(kind === 'video' ? '映像' : '音声', duration - track.lead);
       }
     }
   };
@@ -88,15 +109,21 @@ function segmentIndex(trackId, entries) {
   return data;
 }
 
-function shiftDecodeTimes(data, tracks, ticks, find, part) {
+function updateFragments(data, tracks, ticks, find, part) {
   for (const traf of find(data, ['moof', 'traf'])) {
     const [header] = find(traf, ['tfhd']), [time] = find(traf, ['tfdt']);
-    const id = new DataView(header.buffer, header.byteOffset, header.byteLength).getUint32(4);
-    const track = tracks.find(track => track.id === id);
+    const tfhd = new DataView(header.buffer, header.byteOffset, header.byteLength);
+    const track = tracks.find(track => track.id === tfhd.getUint32(4));
+    // The bundled muxer supplies an explicit sample description index and no base-data-offset.
+    if (!track || tfhd.getUint32(0) !== 0x3a) throw new Mp4MergeError(part + 'の映像・音声の形式を指定できませんでした。');
+    tfhd.setUint32(4,track.outputId);
+    tfhd.setUint32(8,track.description);
+    if (!ticks) continue;
     // The bundled mux.js writes 64-bit tfdt values.
-    if (!track?.timescale || !time || time[0] !== 1 || time.length < 12) throw new Mp4MergeError(part + 'の再生時刻を補正できませんでした。');
+    if (!time || time[0] !== 1 || time.length < 12) throw new Mp4MergeError(part + 'の再生時刻を補正できませんでした。');
     const view = new DataView(time.buffer, time.byteOffset, time.byteLength);
-    view.setBigUint64(4, view.getBigUint64(4) + BigInt(Math.round(ticks * track.timescale / 90000)));
+    const base = view.getBigUint64(4);
+    view.setBigUint64(4,base + BigInt(Math.round(ticks * track.timescale / 90000)));
   }
 }
 
@@ -107,8 +134,9 @@ export async function exportTsAsMp4(file, ends, duration, writer, signal, progre
   const { Transmuxer, probe } = globalThis.muxjs;
   const muxer = new Transmuxer({ remux: true, keepOriginalTimestamps: false });
   const timeline = tsTimeline(muxer);
-  let events = [], formats, outputPosition = 0, indexPosition, groupLength, indexTrack;
+  let events = [], outputPosition = 0, indexPosition, groupLength, indexTrack;
   const indexed = typeof writer.seek === 'function', entries = [];
+  const descriptions = new TsDescriptions(probe,indexed,ends.length);
   muxer.on('data', segment => events.push(segment));
 
   async function finishSegment(end) {
@@ -119,24 +147,25 @@ export async function exportTsAsMp4(file, ends, duration, writer, signal, progre
     let segmentSize = 0;
     for (const event of events) {
       if (!['combined', 'video', 'audio'].includes(event.type) || !event.data?.length) throw new Mp4MergeError(part + 'のトラックをMP4に書き出せませんでした。');
-      const descriptions = probe.findBox(event.initSegment, ['moov', 'trak', 'mdia', 'minf', 'stbl', 'stsd']);
-      const tracks = probe.tracks(event.initSegment);
-      if (!tracks.length || descriptions.length !== tracks.length) throw new Mp4MergeError(part + 'の映像・音声の形式を読み取れませんでした。');
-      const signature = tracks.map((track, i) => track.id + '/' + track.codec + '/' + descriptions[i].join(',')).sort().join('|');
-      if (!formats) {
-        formats = signature;
-        finalizeHeader(event.initSegment, duration, probe.findBox);
-        await writeMediaBlocks(event.initSegment, writer, signal);
-        outputPosition += event.initSegment.length;
-        indexTrack = (tracks.find(track => track.type === 'video') || tracks[0]).id;
-      } else if (formats !== signature) throw new Mp4MergeError(part + 'で映像・音声の構成または形式が変わりました。');
+      const tracks = descriptions.read(event.initSegment,part);
+      if (!outputPosition) {
+        outputPosition = descriptions.capacity;
+        indexTrack = (tracks.find(track => track.type === 'video') || tracks[0]).outputId;
+        if (!indexed) {
+          const header = descriptions.header();
+          finalizeHeader(header,duration,probe.findBox);
+          await writeMediaBlocks(header,writer,signal);
+        }
+      }
       if (indexed && !entries.length && !segmentSize) {
         groupLength = Math.min(0xffff, ends.length - segment);
         indexPosition = outputPosition;
         outputPosition += 40 + 12 * groupLength;
         await writer.seek(outputPosition);
       }
-      if (clock.offset) shiftDecodeTimes(event.data, tracks, clock.offset, probe.findBox, part);
+      if (clock.offset || tracks.some(track => track.description !== 1 || track.outputId !== track.id)) {
+        updateFragments(event.data, tracks, clock.offset, probe.findBox, part);
+      }
       signal.throwIfAborted();
       await writeMediaBlocks(event.data, writer, signal);
       segmentSize += event.data.length;
@@ -177,8 +206,22 @@ export async function exportTsAsMp4(file, ends, duration, writer, signal, progre
       }
     }
     signal.throwIfAborted();
-    if (!formats || segment !== ends.length) throw boundaryError();
+    if (!outputPosition || segment !== ends.length) throw boundaryError();
     timeline.verify(duration);
+    if (indexed) {
+      // Fill the reserved prefix once. The compressed media stays at its original file offsets.
+      const header = descriptions.header(), prefix = new Uint8Array(descriptions.capacity);
+      finalizeHeader(header,duration,probe.findBox);
+      prefix.set(header);
+      if (prefix.length > header.length) {
+        new DataView(prefix.buffer).setUint32(header.length,prefix.length-header.length);
+        prefix.set([0x66,0x72,0x65,0x65],header.length+4); // free
+      }
+      await writer.write({type:'write',position:0,data:prefix});
+      signal.throwIfAborted();
+      await writer.seek(outputPosition);
+      signal.throwIfAborted();
+    }
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();

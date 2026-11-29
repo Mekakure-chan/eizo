@@ -1,23 +1,26 @@
 import assert from 'node:assert/strict';
 import { seedFolderSetting } from './folder-presets.mjs';
+import { checkChangedPlayback } from './mp4-playback.mjs';
+import { changedArchives } from '../ts-changes.mjs';
 
-export const tsCases = ['tsstop','tsmanual','tsaskyes','tsaskno','tsauto','tsnative','tshealthy'];
+export const tsCases = ['tsstop','tsmanual','tsaskyes','tsaskno','tsauto','tsnative','tshealthy',...Object.keys(changedArchives)];
 const segmentReads = new Map();
 export const tsSegmentReads = mode => segmentReads.get(mode) || 0;
 
 export function serveTsFixture(res, pathname, video) {
   const leaf = pathname.split('/').at(-1);
+  const mode = pathname.split('/').at(-2), archive = changedArchives[mode];
   if (leaf === 'playlist.m3u8') {
     const extra = pathname.includes('/tshealthy/') ? '' : '#EXTINF:1,\nempty.ts\n';
+    const segments = archive ? archive.map((part,i) => '#EXTINF:'+part.duration+',\n'+i+'.ts\n').join('') : '#EXTINF:1.5,\nfirst.ts\n'+extra;
     res.writeHead(200,{'Content-Type':'application/vnd.apple.mpegurl'}).end(
-      '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.5,\nfirst.ts\n'+extra+'#EXT-X-ENDLIST\n');
+      '#EXTM3U\n#EXT-X-TARGETDURATION:2\n'+segments+'#EXT-X-ENDLIST\n');
     return;
   }
-  const mode = pathname.split('/').at(-2);
   segmentReads.set(mode,tsSegmentReads(mode)+1);
   const packet = Buffer.alloc(188,0xff);
   packet.set([0x47,0x1f,0xff,0x10]);
-  const bytes = leaf === 'first.ts' ? video : packet;
+  const bytes = archive ? archive[parseInt(leaf,10)].data : leaf === 'first.ts' ? video : packet;
   res.writeHead(200,{'Content-Type':'video/mp2t','Content-Length':bytes.length}).end(bytes);
 }
 
@@ -25,7 +28,7 @@ export async function testTsFallback({mode,context,base,top,worker,until,startFr
   const index = await context.newPage(), src = await context.newPage();
   const media = top+'/ts-fallback/'+mode+'/playlist.m3u8';
   const native = mode === 'tsnative', manual = mode === 'tsmanual' || native;
-  const healthy = mode === 'tshealthy', folder = 'TS-'+mode;
+  const changed = !!changedArchives[mode], healthy = mode === 'tshealthy' || changed, folder = 'TS-'+mode;
   const policy = ['tsauto','tsnative','tshealthy'].includes(mode) ? 'auto' : mode.startsWith('tsask') ? 'ask' : 'stop';
   const downloaded = await downloadCount();
   const packet = Buffer.alloc(188,0xff); packet.set([0x47,0x1f,0xff,0x10]);
@@ -66,7 +69,7 @@ export async function testTsFallback({mode,context,base,top,worker,until,startFr
       await startFromToolbar(src,tabId);
     }
     const row = index.locator('#list li').filter({hasText:mode});
-    if (policy === 'stop') {
+    if (policy === 'stop' && !healthy) {
       await row.getByText(/映像も音声も読み取れませんでした|このTSの映像・音声/).first().waitFor();
       assert.match(await row.innerText(),/保存に失敗しました/);
       assert.match(await row.innerText(),/2\/2 区間目から映像も音声も読み取れませんでした/);
@@ -86,7 +89,7 @@ export async function testTsFallback({mode,context,base,top,worker,until,startFr
       if (mode === 'tsaskno') { await clickPanel(src,tabId,name); await row.locator('[data-state="canceled"]').waitFor(); }
       else { await src.close(); await row.getByRole('button',{name,exact:true}).click(); }
     }
-    const saved = policy === 'auto' || mode === 'tsaskyes';
+    const saved = healthy || policy === 'auto' || mode === 'tsaskyes';
     if (saved) {
       const badge = row.locator('[data-state="saved"]');
       await badge.waitFor();
@@ -107,13 +110,17 @@ export async function testTsFallback({mode,context,base,top,worker,until,startFr
       assert.deepEqual(files.map(f=>f[0]),saved ? [mode+(healthy ? '.mp4' : '.ts')] : []);
       if (healthy) assert.equal(Buffer.from(files[0][1]).subarray(4,8).toString(),'ftyp');
       else if (saved) assert.deepEqual(Buffer.from(files[0][1]),expected);
+      if (changed) {
+        assert.equal(tsSegmentReads(mode),changedArchives[mode].length,'one acquisition per segment');
+        await checkChangedPlayback(index,mode,files[0][1]);
+      }
     }
     const run = await index.evaluate(async media => (await (await import('./queue.mjs')).allEntries(false)).find(e=>e.page.job.url===media).page.run,media);
     await until(() => index.evaluate(async run => {
       try { await (await import('./queue-files.mjs')).getResult(run); return false; }
       catch (error) { return error.missingSpool; }
     },run),'completed or declined TS to release its temporary file');
-    console.log(mode,'verified TS conversion failure, disposition and cleanup');
+    console.log(mode,healthy ? 'verified saved MP4 and cleanup' : 'verified TS conversion failure, disposition and cleanup');
   } finally {
     if (native) await useChromeFilename(false);
     await worker.evaluate(() => chrome.storage.local.remove('hls-ts-fallback:normal'));

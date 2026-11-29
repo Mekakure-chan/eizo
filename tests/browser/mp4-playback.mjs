@@ -97,3 +97,59 @@ export async function testSavedPlayback(context, base) {
     }
   } finally { await page.close(); }
 }
+
+export async function checkChangedPlayback(page,mode,bytes) {
+  const changesSize = mode !== 'tslateaudio';
+  const points = changesSize ? [.2,2.7,3.2] : [.2,7.8,8.7];
+  await page.bringToFront();
+  const frames = await page.evaluate(async ({bytes,points}) => {
+    const video = document.createElement('video');
+    video.muted = true;
+    document.body.append(video);
+    let stage = 'metadata';
+    const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)],{type:'video/mp4'}));
+    const failed = new Promise((_,reject) => {
+      video.onerror = () => reject(new Error(video.error.message));
+      AbortSignal.timeout(12000).addEventListener('abort',() => reject(new Error('saved video at '+stage+' / '+video.currentTime+' ready '+video.readyState)));
+    });
+    const event = name => Promise.race([failed,new Promise(resolve => video.addEventListener(name,resolve,{once:true}))]);
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const drawing = canvas.getContext('2d',{willReadFrequently:true});
+    try {
+      const loaded = event('loadedmetadata');
+      video.src = url;
+      await loaded;
+      const result = [];
+      for (const time of points) {
+        stage = 'seek '+time;
+        const sought = event('seeked');
+        video.currentTime = time;
+        await sought;
+        drawing.drawImage(video,0,0,1,1);
+        result.push([video.videoWidth,video.videoHeight,...drawing.getImageData(0,0,1,1).data]);
+      }
+      return result;
+    } finally { video.removeAttribute('src'); video.load(); video.remove(); URL.revokeObjectURL(url); }
+  },{bytes,points});
+  assert.deepEqual(frames.map(f=>f.slice(0,2)),changesSize ? [[32,32],[64,48],[32,32]] : [[32,32],[32,32],[32,32]]);
+  frames.forEach(([, ,r,g,b,a],i) => {
+    const blue = changesSize && i === 1;
+    assert.ok((blue ? r < 12 && g < 12 && b > 240 : r > 40 && g > 80 && b > 195) && a === 255,'decoded pixels at '+points[i]+': '+frames[i]);
+  });
+  console.log(mode,'decoded saved MP4 frames',JSON.stringify(frames));
+  if (mode === 'tschange') {
+    const frequency = await page.evaluate(async bytes => {
+      const audio = new AudioContext({sampleRate:48000});
+      try {
+        const pcm = (await audio.decodeAudioData(new Uint8Array(bytes).buffer)).getChannelData(0);
+        // Count positive crossings in the centre of the 880 Hz tone.
+        const from = Math.round(2.6*48000), to = Math.round(2.9*48000);
+        let crossings = 0;
+        for (let i=from;i<to;i++) if (pcm[i] <= 0 && pcm[i+1] > 0) crossings++;
+        return crossings*48000/(to-from);
+      } finally { await audio.close(); }
+    },bytes);
+    assert.ok(Math.abs(frequency-880) < 8,'decoded audio frequency '+frequency);
+  }
+}
