@@ -1,6 +1,7 @@
 import { incompletePart, mp4BoxReader } from './mp4-boxes.mjs';
 import { httpUrl, timeLabel } from './media.mjs';
 import { canCheckBodyLength } from './http-body.mjs';
+import { TsAudioHint } from './ts-audio-hint.mjs';
 
 function attrs(line) {
   const result = {};
@@ -277,7 +278,7 @@ async function readChunk(reader, url, signal) {
   }
 }
 
-async function copyPart(part, format, writer, signal, checkAccess, fetchResource, audio, partStart, readableOrigins) {
+async function copyPart(part, format, writer, signal, checkAccess, fetchResource, audio, partStart, readableOrigins, audioHint) {
   const ranged = part.start !== undefined;
   const headers = ranged ? { Range: 'bytes=' + part.start + '-' + part.end } : {};
   const stage = format === 'init' ? '初期化データ' : audio ? '音声区間' : '動画区間';
@@ -285,6 +286,7 @@ async function copyPart(part, format, writer, signal, checkAccess, fetchResource
   await checkRedirect(response, part.url, checkAccess);
   const reader = response.body.getReader();
   try {
+    const survey = audioHint && !audioHint.multiple && format === 'ts' ? new TsAudioHint(audioHint) : null;
     if (ranged) {
       const range = /^bytes (\d+)-(\d+)\/(?:\d+|\*)$/i.exec(response.headers.get('content-range') || '');
       if (response.status !== 206 || !range || +range[1] !== part.start || +range[2] !== part.end) throw new Error('配信元が指定範囲の動画データを返しませんでした。');
@@ -295,6 +297,7 @@ async function copyPart(part, format, writer, signal, checkAccess, fetchResource
     for (;;) {
       const { value, done } = await readChunk(reader, part.url, signal);
       if (done) break;
+      survey?.push(value);
       total += value.byteLength;
       if (boxes || detected) {
         boxes?.push(value, total - value.byteLength);
@@ -332,6 +335,12 @@ async function copyPart(part, format, writer, signal, checkAccess, fetchResource
       if (response.detachedOrigin) readableOrigins.add(response.detachedOrigin);
       else readableOrigins.clear();
     }
+    if (survey) {
+      audioHint.first = survey.first;
+      audioHint.pid = survey.pid;
+      audioHint.multiple = survey.multiple;
+      audioHint.mixed = survey.mixed;
+    }
     return {total, extendsToFileEnd:openEndedSize > 0xffffffff};
   } catch (error) {
     await reader.cancel().catch(() => {});
@@ -341,7 +350,7 @@ async function copyPart(part, format, writer, signal, checkAccess, fetchResource
   }
 }
 
-function partWriter(writer, signal, checkAccess, fetchResource, audio, resolution) {
+function partWriter(writer, signal, checkAccess, fetchResource, audio, resolution, audioHint) {
   let position = 0, extendsToFileEnd = false;
   // Only a complete direct media segment from this rendition establishes that
   // its origin is readable after the player disconnects.
@@ -351,7 +360,7 @@ function partWriter(writer, signal, checkAccess, fetchResource, audio, resolutio
     if (extendsToFileEnd) throw new Error('長さが未指定で4 GiB以上のMP4ボックスの後に、次の区間を連結できません。');
     try {
       const result = await retryTransient(() => copyPart(part, format, writer, signal, checkAccess, fetchResource, audio, position,
-        segment ? readableOrigins : undefined), signal, () => writer.truncate(position));
+        segment ? readableOrigins : undefined,audioHint), signal, () => writer.truncate(position));
       position += result.total;
       extendsToFileEnd = result.extendsToFileEnd;
       return result.total;
@@ -377,7 +386,8 @@ export async function writePlan(plan, writer, signal = new AbortController().sig
   if (plan.live) throw new Error('ライブ配信はライブ保存を選んでください。');
   const format = plan.audioRendition && !plan.init ? 'audio' : plan.extension;
   let bytes = 0, duration = 0;
-  const fetchPart = partWriter(writer, signal, checkAccess, fetchResource, plan.audioRendition, plan.resolution);
+  const fetchPart = partWriter(writer, signal, checkAccess, fetchResource, plan.audioRendition, plan.resolution,
+    format === 'ts' ? (plan.tsAudioHint = {}) : null);
   if (plan.init) bytes += await fetchPart(plan.init, 'init');
   if (track) track.initBytes = bytes;
   for (const [index, part] of plan.parts.entries()) {
@@ -446,7 +456,8 @@ export async function writeLivePlan(preview, writer, signal, stopSignal, checkAc
   let bytes = 0, count = 0, duration = 0;
   let next, previous;
   const rollback = () => writer.truncate(bytes);
-  const fetchPart = partWriter(writer, io, checkAccess, fetchResource, preview.audioRendition, preview.resolution);
+  const fetchPart = partWriter(writer, io, checkAccess, fetchResource, preview.audioRendition, preview.resolution,
+    format === 'ts' ? (preview.tsAudioHint = {}) : null);
   try {
     for (;;) {
       const requestedAt = performance.now();

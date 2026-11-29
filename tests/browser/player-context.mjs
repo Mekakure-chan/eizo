@@ -8,6 +8,7 @@ import { testSourcePanelReload, testSourcePanelConnection } from './source-panel
 import { serveTsFixture, testTsFallback, tsCases } from './ts-fallback.mjs';
 import { testTsSaveRecovery, tsRecoveryCases } from './ts-save-recovery.mjs';
 import { checkSavedPair, testSavedPlayback } from './mp4-playback.mjs';
+import { testAudioRate } from './ts-audio-rate.mjs';
 import { testUpdateRetry } from './update-retry.mjs';
 import { testRetryRecovery } from './retry-recovery.mjs';
 import { gapPreferenceKey } from '../../extension/queue.mjs';
@@ -474,9 +475,10 @@ try {
   });
   const downloadCount = () => worker.evaluate(async () => (await chrome.downloads.search({})).length);
   const cases = process.env.HLS_TEST_CASES?.split(',') || ['playback','moduleupdate','updateretry','retryengine','retrychoice','retrysavehandoff','retryadmission','retrycancelsave','listprogress','listfilters','directinline','directpermission','slowpanel','cleanupretry','queuerecovery','fragmentcheck','segment403','gapauto637','missingtrack','shortsound',...qualityModes,...damagedModes,'listlive','listfiles','listowner','listnative','listcapture','savelimit','wildcard','exact','private','framed','framedlegacy','parallel','latefolder','repeatname','nativefilename','observedfilename','cancelpicker','singlelive','partialicon','framedoff','topplayer','livestopinline','off','denied','frameddenied','ownerclosed','manual','live','publicframed', ...midTransfer,'preset','fileintegrity','nativefirst','folderpresets',
-    'detectroute','queueleave','queueclose','queuereload','readyroute','folderreply',...lostReplyCases,'pickerabort','directbody','emptysource',...tsCases,...tsRecoveryCases,'probebegin','probefetch','probequeue','probecommit','probeorphan','startunsent','startack','startunavailable','panelconnection','panelreload'];
+    'detectroute','queueleave','queueclose','queuereload','readyroute','folderreply',...lostReplyCases,'pickerabort','directbody','emptysource',...tsCases,...tsRecoveryCases,'audioratechecks','probebegin','probefetch','probequeue','probecommit','probeorphan','startunsent','startack','startunavailable','panelconnection','panelreload'];
   for (const mode of cases) {
     if (mode === 'playback') { await testSavedPlayback(context,base); continue; }
+    if (mode === 'audioratechecks') { await testAudioRate(context,base); continue; }
     if (mode === 'moduleupdate') { await testModuleUpdate({context,base,cdn,project,extension}); continue; }
     await worker.evaluate(seedFolderSetting);
     if (mode === 'emptysource') {

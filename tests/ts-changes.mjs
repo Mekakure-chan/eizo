@@ -23,9 +23,10 @@ export function shiftTimestamps(bytes, delta) {
 }
 
 const fixture = name => readFile(new URL('./fixtures/' + name,import.meta.url));
-const [both,blue,silent] = await Promise.all(['three-segments.ts','blue-64x48.ts','video-only.ts'].map(fixture));
+const [both,blue,silent,stereo] = await Promise.all(['three-segments.ts','blue-64x48.ts','video-only.ts','stereo-tones-44100.ts'].map(fixture));
 const first = both.subarray(0,2632);
 export const changedArchives = {
   tschange: [first,first,first,first,first,blue,first].map((bytes,i) => ({duration:.5, data:shiftTimestamps(bytes,i*45000)})),
+  tsrate: [first,first,first,first,first,stereo,first].map((bytes,i) => ({duration:.5, data:shiftTimestamps(bytes,i*45000)})),
   tslateaudio: [...Array(5).fill(silent),both].map((bytes,i) => ({duration:1.5, data:shiftTimestamps(bytes,i*135000)}))
 };

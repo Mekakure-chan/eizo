@@ -201,7 +201,8 @@ async function acquireHls(run, job, writer, signal, stop, report, fetchResource,
   if (plan.live) outcome = await writeLivePlan(plan, writer, signal, stop, authorize, update, fetchResource);
   else outcome = { bytes: await writePlan(plan, writer, signal, update, authorize, fetchResource, tracks?.video, previousFailure),
     duration: plan.duration, count: plan.parts.length };
-  return archiveResult({ ...outcome, kind: plan.extension === 'ts' ? 'ts' : 'file', extension: 'mp4', live:plan.live, ends }, tracks);
+  return archiveResult({ ...outcome, kind: plan.extension === 'ts' ? 'ts' : 'file', extension: 'mp4', live:plan.live, ends,
+    ...(plan.tsAudioHint?.mixed ? {mixedAudio:true} : {}) }, tracks);
 }
 
 export async function acquireMedia(page, { signal, stop, report, recordFormat, skipGaps = false, previousFailure, openPlayer = queuePlayer, authorize = requireOrigins }) {
@@ -278,7 +279,7 @@ export async function openExport(run, ext) {
   }
   const file = await readFile(run, 'video', result.bytes);
   if (result.kind === 'ts' && ext === 'mp4') {
-    return { writeTo: (writer,signal,progress) => exportTsAsMp4(file,result.ends,result.duration,writer,signal,progress) };
+    return { writeTo: (writer,signal,progress) => exportTsAsMp4(file,result.ends,result.duration,writer,signal,progress,result.mixedAudio) };
   }
   return { file, writeTo: (writer,signal,progress) => writeMediaBlocks(file,writer,signal,progress) };
 }

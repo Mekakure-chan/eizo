@@ -225,11 +225,11 @@ test('an initially video-only programme can introduce audio at segment six witho
   } finally { input.dispose(); }
 });
 
-test('a change of AAC sample rate cannot produce a nominally saved MP4 with the wrong pitch', async () => {
+test('without an AAC encoder a sample-rate switch clearly fails before publishing a wrong-pitch MP4', async () => {
   const source = await readFile(new URL('./fixtures/blue-tone-44100.ts',import.meta.url));
   const blocks = changedArchives.tschange.map(part => part.data);
   blocks[5] = shiftTimestamps(source,5*45000);
-  await assert.rejects(indexedMovie(blocks,3.5),{name:'Mp4MergeError',message:/6\/7 区間目.*48000 Hz.*44100 Hz/});
+  await assert.rejects(indexedMovie(blocks,3.5),{name:'Mp4MergeError',message:/6\/7 区間目.*48000 Hz.*44100 Hz.*変換できません/});
 });
 
 test('adding audio after five identical TS clock resets does not overlap the previous video segment', async () => {

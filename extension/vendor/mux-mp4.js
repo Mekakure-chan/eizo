@@ -6585,6 +6585,8 @@
       track.baseMediaDecodeTime = trackDecodeInfo.calculateTrackBaseMediaDecodeTime(track, options.keepOriginalTimestamps); // amount of audio filled but the value is in video clock rather than audio clock
 
       videoClockCyclesOfSilencePrefixed = audioFrameUtils.prefixWithSilence(track, frames, audioAppendStartTs, videoBaseMediaDecodeTime); // we have to build the index from byte locations to
+      // Eizo: expose the retained AAC frames before the per-segment MP4 header loses individual sample rates.
+      if (options.onAudioFrames && frames.length) { options.onAudioFrames(frames, track); }
       // samples (that is, adts frames) in the audio data
 
       track.samples = audioFrameUtils.generateSampleTable(frames); // concatenate the audio data to constuct the mdat

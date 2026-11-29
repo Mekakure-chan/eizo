@@ -92,6 +92,10 @@ export async function testTsFallback({mode,context,base,top,worker,until,startFr
     const saved = healthy || policy === 'auto' || mode === 'tsaskyes';
     if (saved) {
       const badge = row.locator('[data-state="saved"]');
+      if (healthy) {
+        await row.locator('[data-state="saved"],[data-state="mergeFailed"],[data-state="failed"]').first().waitFor();
+        assert.ok(await badge.count(),await row.innerText());
+      }
       await badge.waitFor();
       assert.equal(await badge.innerText(),healthy ? '保存済み' : '保存済み（TS）');
     }

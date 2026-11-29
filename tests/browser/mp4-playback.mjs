@@ -117,15 +117,17 @@ export async function checkChangedPlayback(page,mode,bytes) {
     canvas.width = canvas.height = 1;
     const drawing = canvas.getContext('2d',{willReadFrequently:true});
     try {
-      const loaded = event('loadedmetadata');
+      const loaded = event('loadeddata');
       video.src = url;
       await loaded;
       const result = [];
       for (const time of points) {
         stage = 'seek '+time;
         const sought = event('seeked');
+        const presented = new Promise(resolve => video.requestVideoFrameCallback(resolve));
         video.currentTime = time;
         await sought;
+        await Promise.race([failed,presented]);
         drawing.drawImage(video,0,0,1,1);
         result.push([video.videoWidth,video.videoHeight,...drawing.getImageData(0,0,1,1).data]);
       }
@@ -138,6 +140,41 @@ export async function checkChangedPlayback(page,mode,bytes) {
     assert.ok((blue ? r < 12 && g < 12 && b > 240 : r > 40 && g > 80 && b > 195) && a === 255,'decoded pixels at '+points[i]+': '+frames[i]);
   });
   console.log(mode,'decoded saved MP4 frames',JSON.stringify(frames));
+  if (mode === 'tsrate') {
+    const {rate,channels,duration,tones,audible} = await page.evaluate(async bytes => {
+      const file = new Uint8Array(bytes);
+      const audio = muxjs.probe.tracks(file).find(track => track.type === 'audio');
+      const offline = new OfflineAudioContext(2,1,48000);
+      const decoded = await offline.decodeAudioData(file.buffer);
+      const tones = [];
+      const audible = [];
+      for (let channel=0; channel<decoded.numberOfChannels; channel++) {
+        const pcm = decoded.getChannelData(channel);
+        const frequency = (from,to) => {
+          let crossings = 0, peak = 0;
+          for (let i=Math.round(from*48000); i<Math.round(to*48000); i++) {
+            peak = Math.max(peak,Math.abs(pcm[i]));
+            if (pcm[i]<=0 && pcm[i+1]>0) crossings++;
+          }
+          return peak < .01 ? 0 : crossings/(to-from);
+        };
+        tones.push([frequency(.2,.4),frequency(2.65,2.85),frequency(3.25,3.45)]);
+        const first = pcm.findIndex(value=>Math.abs(value)>.035);
+        const last = pcm.findLastIndex(value=>Math.abs(value)>.035);
+        audible.push([first/48000,last/48000]);
+      }
+      return {rate:audio.timescale,channels:decoded.numberOfChannels,duration:decoded.duration,tones,audible};
+    },bytes);
+    assert.equal(rate,48000);
+    assert.equal(channels,2);
+    assert.ok(Math.abs(duration-3.5)<.09);
+    tones.forEach(([lead,pitch,tail],i) => {
+      assert.equal(lead,0);
+      assert.ok(Math.abs(pitch-[660,990][i]) < 10,JSON.stringify(tones));
+      assert.equal(tail,0);
+      assert.ok(Math.abs(audible[i][0]-2.5)<.085 && Math.abs(audible[i][1]-3)<.085,'sound boundaries '+audible[i]);
+    });
+  }
   if (mode === 'tschange') {
     const frequency = await page.evaluate(async bytes => {
       const audio = new AudioContext({sampleRate:48000});

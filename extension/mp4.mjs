@@ -31,8 +31,13 @@ function tsTimeline(muxer) {
     muxer.on(kind + 'SegmentTimingInfo', value => timing.set(kind, value));
   }
   return {
-    advance(part) {
+    advance(part, audio) {
       if (!timing.size) throw new Mp4MergeError(part + 'の再生時刻を読み取れませんでした。');
+      const sound = timing.get('audio');
+      if (sound && audio?.varies) {
+        const ticks = Math.round(audio.frames.reduce((seconds,frame) => seconds + 1024/(frame.samplerate || audio.rate),0)*90000);
+        sound.end = {...sound.end, dts:sound.start.dts+ticks, pts:sound.start.pts+ticks};
+      }
       const continuing = [...timing].filter(([kind]) => tracks.has(kind));
       const joining = continuing.length > 0 && continuing.length < timing.size;
       const earliest = Math.min(...[...timing.values()].map(t => t.start.dts));
@@ -74,7 +79,8 @@ function tsTimeline(muxer) {
       elapsed += (primary.end.dts - primary.start.dts) / 90000;
       const start = Math.round(primary.start.pts + offset);
       timing.clear();
-      return {offset, start, end:start + Math.round(primary.end.dts - primary.start.dts)};
+      return {offset, start, end:start + Math.round(primary.end.dts - primary.start.dts),
+        audioStart:sound && sound.start.dts + offset, audioEnd:sound && sound.end.dts + offset};
     },
     verify(duration) {
       for (const [kind, track] of tracks) {
@@ -95,7 +101,7 @@ function segmentIndex(trackId, entries) {
   view.setUint16(38,entries.length);
   for (const [i, entry] of entries.entries()) {
     const duration = (entries[i+1]?.start ?? entry.end) - entry.start;
-    if (entry.start < 0 || duration <= 0 || duration > 0xffffffff || entry.size > 0x7fffffff) {
+    if (entry.start < 0 || duration <= 0 || duration > 0xffffffff || !entry.size || entry.size > 0x7fffffff) {
       // Unrepresentable ranges may still be valid MP4 fragments. Never publish a misleading index.
       data.set([0x66,0x72,0x65,0x65],4); // free
       return data;
@@ -127,26 +133,86 @@ function updateFragments(data, tracks, ticks, find, part) {
   }
 }
 
-export async function exportTsAsMp4(file, ends, duration, writer, signal, progress) {
-  signal.throwIfAborted();
-  if (!Array.isArray(ends) || !ends.length || ends.at(-1) !== file.size ||
-      ends.some((end,i) => !Number.isSafeInteger(end) || end <= (i ? ends[i-1] : 0))) throw boundaryError();
-  const { Transmuxer, probe } = globalThis.muxjs;
-  const muxer = new Transmuxer({ remux: true, keepOriginalTimestamps: false });
+class AudioFormatChange extends Mp4MergeError {}
+
+async function* tsSegments(file, ends, duration, signal, audioOnly = false) {
+  const {Transmuxer} = globalThis.muxjs;
+  let events = [], audio, emitted = false;
+  const muxer = new Transmuxer({remux:true,keepOriginalTimestamps:false,onAudioFrames(frames,track) {
+    const first = frames.find(frame => frame.samplerate) || track;
+    const rate = first.samplerate, channels = first.channelcount, profile = first.audioobjecttype;
+    const different = frames.find(frame => frame.samplerate && (frame.samplerate !== rate ||
+      frame.channelcount !== channels || frame.audioobjecttype !== profile));
+    audio = {frames,rate,channels,profile,index:first.samplingfrequencyindex,varies:!!different,
+      changedRate:different?.samplerate,changedChannels:different?.channelcount};
+  }});
   const timeline = tsTimeline(muxer);
-  let events = [], outputPosition = 0, indexPosition, groupLength, indexTrack;
+  muxer.on('data',event => {
+    if (event.data?.length) emitted = true;
+    if (!audioOnly) events.push(event);
+  });
+  const reader = file.stream().getReader();
+  let consumed = 0, segment = 0;
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      const {done,value} = await reader.read();
+      if (done) break;
+      let offset = 0;
+      while (offset < value.byteLength) {
+        signal.throwIfAborted();
+        if (segment >= ends.length) throw boundaryError();
+        const count = Math.min(value.byteLength-offset,ends[segment]-consumed);
+        muxer.push(value.subarray(offset,offset+count));
+        consumed += count;
+        offset += count;
+        if (consumed !== ends[segment]) continue;
+        const part = (segment+1)+'/'+ends.length+' 区間目';
+        muxer.flush();
+        if (!emitted) throw new Mp4MergeError(part + 'から映像も音声も読み取れませんでした。');
+        const clock = timeline.advance(part,audio);
+        yield {segment,part,events,audio,clock};
+        events = [];
+        emitted = false;
+        audio = undefined;
+        segment++;
+      }
+    }
+    signal.throwIfAborted();
+    if (segment !== ends.length) throw boundaryError();
+    timeline.verify(duration);
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+    muxer.dispose();
+  }
+}
+
+async function writeTsMovie(file, ends, duration, writer, signal, progress, normalizer) {
+  const {probe} = globalThis.muxjs;
+  let outputPosition = 0, indexPosition, groupLength, indexTrack, firstAudio;
   const indexed = typeof writer.seek === 'function', entries = [];
   const descriptions = new TsDescriptions(probe,indexed,ends.length);
-  muxer.on('data', segment => events.push(segment));
-
-  async function finishSegment(end) {
-    const part = (segment + 1) + '/' + ends.length + ' 区間目';
-    muxer.flush();
-    if (!events.some(event => event.data?.length)) throw new Mp4MergeError(part + 'から映像も音声も読み取れませんでした。');
-    const clock = timeline.advance(part);
+  for await (const {segment,part,events,audio,clock} of tsSegments(file,ends,duration,signal)) {
+    if (audio && !normalizer) {
+      firstAudio ??= {rate:audio.rate,channels:audio.channels,profile:audio.profile};
+      if (audio.varies || audio.rate !== firstAudio.rate || audio.channels !== firstAudio.channels || audio.profile !== firstAudio.profile) {
+        const describe = (rate,channels) => rate + ' Hz・' + channels + ' ch';
+        throw new AudioFormatChange(part + 'で音声の設定が切り替わりました（' + describe(firstAudio.rate,firstAudio.channels) +
+          ' → ' + describe(audio.changedRate ?? audio.rate,audio.changedChannels ?? audio.channels) + '）。');
+      }
+    }
     let segmentSize = 0;
     for (const event of events) {
+      let normalizedAudio = [];
       if (!['combined', 'video', 'audio'].includes(event.type) || !event.data?.length) throw new Mp4MergeError(part + 'のトラックをMP4に書き出せませんでした。');
+      let pieces = [event.data];
+      if (normalizer && audio) {
+        const normalized = await normalizer.replace(event,clock,segment === ends.length-1,part);
+        pieces = normalized.video;
+        event.initSegment = normalized.init;
+        normalizedAudio = normalized.audio;
+      }
       const tracks = descriptions.read(event.initSegment,part);
       if (!outputPosition) {
         outputPosition = descriptions.capacity;
@@ -164,11 +230,15 @@ export async function exportTsAsMp4(file, ends, duration, writer, signal, progre
         await writer.seek(outputPosition);
       }
       if (clock.offset || tracks.some(track => track.description !== 1 || track.outputId !== track.id)) {
-        updateFragments(event.data, tracks, clock.offset, probe.findBox, part);
+        for (const piece of pieces) updateFragments(piece, tracks, clock.offset, probe.findBox, part);
+        if (normalizedAudio.length) updateFragments(normalizedAudio[0],tracks,0,probe.findBox,part);
       }
       signal.throwIfAborted();
-      await writeMediaBlocks(event.data, writer, signal);
-      segmentSize += event.data.length;
+      // sidx references video when present. Put its moof at the indexed offset.
+      for (const piece of [...pieces,...normalizedAudio]) {
+        await writeMediaBlocks(piece,writer,signal);
+        segmentSize += piece.length;
+      }
     }
     outputPosition += segmentSize;
     if (indexed) {
@@ -179,52 +249,50 @@ export async function exportTsAsMp4(file, ends, duration, writer, signal, progre
         entries.length = 0;
       }
     }
-    events = [];
-    progress(end / file.size);
+    progress(ends[segment]/file.size);
   }
-
-  // The disk stream can read ahead across segments. The transmuxer still flushes at the recorded HLS boundaries.
-  const reader = file.stream().getReader();
-  let consumed = 0, segment = 0;
-  try {
-    for (;;) {
-      signal.throwIfAborted();
-      const { done, value } = await reader.read();
-      if (done) break;
-      let offset = 0;
-      while (offset < value.byteLength) {
-        signal.throwIfAborted();
-        if (segment >= ends.length) throw boundaryError();
-        const count = Math.min(value.byteLength - offset, ends[segment] - consumed);
-        muxer.push(value.subarray(offset, offset + count));
-        consumed += count;
-        offset += count;
-        if (consumed === ends[segment]) {
-          await finishSegment(consumed);
-          segment++;
-        }
-      }
+  signal.throwIfAborted();
+  if (normalizer && !normalizer.complete) throw new Mp4MergeError('変換した音声を末尾までMP4に記録できませんでした。');
+  if (indexed) {
+    // Fill the reserved prefix once. The compressed media stays at its original file offsets.
+    const header = descriptions.header(), prefix = new Uint8Array(descriptions.capacity);
+    finalizeHeader(header,duration,probe.findBox);
+    prefix.set(header);
+    if (prefix.length > header.length) {
+      new DataView(prefix.buffer).setUint32(header.length,prefix.length-header.length);
+      prefix.set([0x66,0x72,0x65,0x65],header.length+4); // free
     }
+    await writer.write({type:'write',position:0,data:prefix});
     signal.throwIfAborted();
-    if (!outputPosition || segment !== ends.length) throw boundaryError();
-    timeline.verify(duration);
-    if (indexed) {
-      // Fill the reserved prefix once. The compressed media stays at its original file offsets.
-      const header = descriptions.header(), prefix = new Uint8Array(descriptions.capacity);
-      finalizeHeader(header,duration,probe.findBox);
-      prefix.set(header);
-      if (prefix.length > header.length) {
-        new DataView(prefix.buffer).setUint32(header.length,prefix.length-header.length);
-        prefix.set([0x66,0x72,0x65,0x65],header.length+4); // free
-      }
-      await writer.write({type:'write',position:0,data:prefix});
-      signal.throwIfAborted();
-      await writer.seek(outputPosition);
-      signal.throwIfAborted();
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
-    muxer.dispose();
+    await writer.seek(outputPosition);
+    signal.throwIfAborted();
   }
+}
+
+export async function exportTsAsMp4(file, ends, duration, writer, signal, progress, mixedAudio = false) {
+  signal.throwIfAborted();
+  if (!Array.isArray(ends) || !ends.length || ends.at(-1) !== file.size ||
+      ends.some((end,i) => !Number.isSafeInteger(end) || end <= (i ? ends[i-1] : 0))) throw boundaryError();
+  let reason = '', initialProgress = 0;
+  if (!mixedAudio) {
+    try { return await writeTsMovie(file,ends,duration,writer,signal,value => { initialProgress = value; progress(value); }); }
+    catch (error) {
+      if (!(error instanceof AudioFormatChange)) throw error;
+      reason = error.message;
+    }
+  }
+  if (typeof AudioEncoder !== 'function' || typeof OfflineAudioContext !== 'function') {
+    throw new Mp4MergeError(reason + 'この環境ではAAC音声を一定の周波数に変換できません。');
+  }
+  const {NormalizedAac} = await import('./ts-audio.mjs');
+  const normalizer = new NormalizedAac(tsSegments(file,ends,duration,signal,true),signal);
+  try {
+    if (!mixedAudio) {
+      // Old waiting jobs have no acquisition hint. Restart from their local TS without another network request.
+      if (typeof writer.truncate !== 'function' || typeof writer.seek !== 'function') throw new Mp4MergeError(reason + '保存先にMP4を作り直せません。');
+      await writer.truncate(0);
+      await writer.seek(0);
+    }
+    return await writeTsMovie(file,ends,duration,writer,signal,value => progress(initialProgress+(1-initialProgress)*value),normalizer);
+  } finally { await normalizer.close(); }
 }

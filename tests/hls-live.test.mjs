@@ -4,6 +4,8 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { loadJobPlan, loadPlan, parsePlaylist, writeLivePlan, writePlan } from '../extension/hls.mjs';
 import { capturePair } from '../extension/renditions.mjs';
+import { changedArchives } from './ts-changes.mjs';
+import { TsAudioHint } from '../extension/ts-audio-hint.mjs';
 import { fetchDetached } from '../extension/page-request.mjs';
 
 function playlist(sequence, lines, end = false) {
@@ -42,6 +44,39 @@ async function fixture(t, handler) {
 }
 const allow = async () => {};
 const signal = () => new AbortController().signal;
+
+test('acquisition detects mixed AAC in split network packets and keeps unchanged TS on the copy path',async () => {
+  for (const mode of ['tschange','tsrate']) {
+    const archive = changedArchives[mode];
+    const plan = {extension:'ts',parts:archive.map(({duration},i) => ({duration,url:'https://example.test/'+i}))};
+    const fetchPart = async url => {
+      const bytes = archive[Number(new URL(url).pathname.slice(1))].data;
+      const body = new ReadableStream({start(controller) {
+        for (let i=0;i<bytes.length;i+=137) controller.enqueue(bytes.subarray(i,i+137));
+        controller.close();
+      }});
+      return Object.defineProperty(new Response(body),'url',{value:url});
+    };
+    const output = file();
+    await writePlan(plan,output,signal(),()=>{},allow,fetchPart);
+    assert.equal(plan.tsAudioHint.mixed,mode === 'tsrate');
+    assert.deepEqual(output.data,Buffer.concat(archive.map(({data}) => data)));
+  }
+});
+
+test('a second audio PID does not make a constant-rate track need conversion',() => {
+  const hint = new TsAudioHint({});
+  const archive = changedArchives.tsrate;
+  hint.push(archive[0].data);
+  assert.ok(Number.isInteger(hint.pid));
+  const other = archive[5].data.slice();
+  for (let i=0;i<other.length;i+=188) {
+    if ((((other[i+1]&31)<<8)|other[i+2])===hint.pid) other[i+2] ^= 1;
+  }
+  hint.push(other);
+  assert.equal(hint.multiple,true);
+  assert.equal(hint.mixed,false);
+});
 
 const mp4File = await readFile(new URL('./fixtures/video-fragments.mp4', import.meta.url));
 const firstMoof = mp4File.indexOf('moof') - 4;

@@ -180,7 +180,7 @@ async function exportFile(ext) {
       if (file.size !== result.bytes) throw new Error('取得済みのファイルサイズが一致しません。');
       if (plan.extension === 'ts' && ext === 'mp4') {
         say('映像と音声をMP4にまとめてストレージに保存しています。');
-        await exportTsAsMp4(file, ends, result.duration, writer, signal, progress);
+        await exportTsAsMp4(file, ends, result.duration, writer, signal, progress, plan.tsAudioHint?.mixed);
       } else {
         say(storageSaveText);
         await writeMediaBlocks(file, writer, signal, progress);
