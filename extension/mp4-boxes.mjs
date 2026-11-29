@@ -10,7 +10,7 @@ export function mp4BoxReader(format) {
   const view = new DataView(header.buffer);
   const wholeFile = format === 'file';
   let filled = 0, headerSize = 8, remaining = 0, first = true;
-  let hasMovie = false, hasFragment = false, hasData = false, needsData = false;
+  let hasMovie = false, hasFragment = false, hasData = false, needsData = false, inMediaData = false;
   let openEndedAt;
   return {
     push(bytes, blockOffset) {
@@ -18,6 +18,7 @@ export function mp4BoxReader(format) {
       while (offset < bytes.length) {
         if (remaining > 0) {
           const count = Math.min(remaining, bytes.length - offset);
+          if (inMediaData) { hasData = true; needsData = false; }
           remaining -= count;
           offset += count;
           continue;
@@ -46,10 +47,8 @@ export function mp4BoxReader(format) {
         if (type === 'moof') {
           if (!wholeFile && needsData) throw incompletePart();
           hasFragment = needsData = true;
-        } else if (type === 'mdat') {
-          if (size > headerSize) hasData = true;
-          needsData = false;
         }
+        inMediaData = type === 'mdat';
         remaining = size - headerSize;
         filled = 0;
         headerSize = 8;

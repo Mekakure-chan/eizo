@@ -60,3 +60,17 @@ test('only groups observed playlists covered by one actual master', async t => {
   assert.equal(await commonMaster([high, base + 'sound', master], allow), master);
   assert.equal(await commonMaster([high, master, base + 'other'], allow), null);
 });
+
+test('ordinary master comments do not hide renditions, and a seek preview belongs to its movie', async () => {
+  const base = 'https://cdn.example/event/';
+  const master = base + 'master.m3u8', movie = base + 'movie.m3u8', preview = base + 'seek.m3u8';
+  const lines = ['#EXTM3U', '#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=8000,URI="seek.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=50000', 'movie.m3u8'];
+  const manifest = async url => ({url, ok:true, status:200,
+    body:new Response(url === master ? lines.join('\n') : '#EXTM3U\n#EXTINF:1,\npart.ts\n#EXT-X-ENDLIST').body});
+  const group = urls => commonMaster(urls, async () => {}, manifest);
+  assert.equal(await group([master, movie, preview]), master, 'the seek preview is a member, never the movie');
+  lines.splice(3, 0, '# CDN annotation', '', '# another annotation');
+  assert.equal(await group([master, movie]), master, 'comments before the rendition URI are ignored');
+  assert.equal(await group([master, movie, base + 'unrelated.m3u8']), null);
+});

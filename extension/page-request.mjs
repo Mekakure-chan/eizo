@@ -83,7 +83,7 @@ function readResponse(port, source, url, { headers, cache, signal }, onDisconnec
             },
             cancel() { close(); }
           }, { highWaterMark: 0 });
-          resolve({ status: msg.status, ok: msg.status >= 200 && msg.status < 300, url: msg.url, fromPlayer: true,
+          resolve({ status: msg.status, ok: msg.status >= 200 && msg.status < 300, url: msg.url, type: msg.responseType, fromPlayer: true,
             headers: new Headers(msg.headers), body: stream });
         } else if (msg.type === 'data') {
           body.enqueue(Uint8Array.from(atob(msg.chunk), c => c.charCodeAt(0)));

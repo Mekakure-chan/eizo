@@ -35,7 +35,7 @@
     visit(doc);
 
     function add(value, details) {
-      if (!value) return;
+      if (!value?.trim()) return;
       let url;
       try { url = new URL(value, doc.baseURI); } catch { return; }
       if (url.protocol === 'blob:') flags.blob = true;
@@ -61,14 +61,17 @@
         players.push({ id, label: label || pageTitle || 'ページ内の動画', width: video.videoWidth, height: video.videoHeight });
       }
       const sources = [...video.querySelectorAll('source[src]')];
-      const type = sources.find(source => source.src === current)?.type || '';
+      const declared = sources.filter(source => source.getAttribute('src').trim());
+      const type = declared.find(source => source.src === current)?.type || '';
       const size = { width: video.videoWidth, height: video.videoHeight, duration: Number.isFinite(video.duration) ? video.duration : null };
       if (doc === document && media.length === 1 && current && !video.srcObject && size.width > 0 && size.height > 0) {
         playback = { resolution: size.width + 'x' + size.height, url: current.startsWith('blob:') ? null : current };
       }
-      add(current, { label, type, source: 'video', ...size });
+      // Chrome can report the document URL as currentSrc for an empty placeholder.
+      const blankCurrent = [video, ...sources].some(el => el.getAttribute('src')?.trim() === '' && el.src === current);
+      if (!blankCurrent || size.width) add(current, { label, type, source: 'video', ...size });
       add(video.getAttribute('src'), { label, source: 'video' });
-      for (const source of sources) add(source.src, { label, type: source.type, source: 'video' });
+      for (const source of declared) add(source.src, { label, type: source.type, source: 'video' });
     }
     if (!protectedPlayer) {
       for (const url of meta) add(url, { source: 'meta' });

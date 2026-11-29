@@ -230,6 +230,39 @@ test('a live MP4 ends at the last complete segment when the next segment stays t
   assert.deepEqual(writer.data, Buffer.concat([initMp4, segmentMp4]));
 });
 
+test('a fragment with only an mdat header is retried even when an earlier fragment had media', async t => {
+  let attempts = 0;
+  const url = await fixture(t, (uri, res) => {
+    if (uri.pathname === '/stream.m3u8') return res.end(playlist(0, ['#EXT-X-MAP:URI="init.mp4"', segment('part.m4s')], true));
+    if (uri.pathname === '/init.mp4') return res.end(initMp4);
+    const empty = Buffer.from(segmentMp4.subarray(0, moofSize + 8));
+    empty.writeUInt32BE(++attempts === 1 ? 8 : 0, moofSize);
+    res.end(Buffer.concat([segmentMp4, attempts < 3 ? empty : segmentMp4]));
+  });
+  const writer = file();
+  await writePlan(await loadPlan(url, allow), writer, signal(), () => {}, allow);
+  assert.equal(attempts, 3, 'both an explicit empty box and an empty box extending to EOF must be rejected');
+  assert.deepEqual(writer.data, Buffer.concat([initMp4, segmentMp4, segmentMp4]));
+});
+
+test('an empty first mdat does not discard a fragment with media in its next mdat', async t => {
+  const emptyBox = Buffer.alloc(8);
+  emptyBox.writeUInt32BE(8); emptyBox.write('mdat',4);
+  const media = Buffer.concat([segmentMp4.subarray(0,moofSize),emptyBox,segmentMp4.subarray(moofSize)]);
+  const dataOffset = media.indexOf('trun') + 12;
+  media.writeInt32BE(media.readInt32BE(dataOffset) + emptyBox.length,dataOffset);
+  let attempts = 0;
+  const url = await fixture(t, (uri, res) => {
+    if (uri.pathname === '/stream.m3u8') return res.end(playlist(0, ['#EXT-X-MAP:URI="init.mp4"', segment('part.m4s')], true));
+    if (uri.pathname === '/init.mp4') return res.end(initMp4);
+    attempts++; res.end(media);
+  });
+  const writer = file();
+  await writePlan(await loadPlan(url, allow), writer, signal(), () => {}, allow);
+  assert.equal(attempts,1);
+  assert.deepEqual(writer.data,Buffer.concat([initMp4,media]));
+});
+
 test('an unbounded mdat ends at its own HLS segment when two fragments are joined', async () => {
   const base = 'http://localhost/stream.m3u8';
   const plan = parsePlaylist(playlist(0, ['#EXT-X-MAP:URI="init.mp4"', segment('a.m4s'), segment('b.m4s')], true), base);

@@ -7,7 +7,7 @@ import { testDetectionNavigation, testQueueDeparture, testReadyQueueNavigation }
 import { testSourcePanelReload, testSourcePanelConnection } from './source-panel.mjs';
 import { serveTsFixture, testTsFallback, tsCases } from './ts-fallback.mjs';
 import { testTsSaveRecovery, tsRecoveryCases } from './ts-save-recovery.mjs';
-import { testSavedPlayback } from './mp4-playback.mjs';
+import { checkSavedPair, testSavedPlayback } from './mp4-playback.mjs';
 import { testUpdateRetry } from './update-retry.mjs';
 import { testRetryRecovery } from './retry-recovery.mjs';
 import { gapPreferenceKey } from '../../extension/queue.mjs';
@@ -17,6 +17,7 @@ import { seedFolderSetting, testFolderPresets, testLostFolderReply } from './fol
 import { testCleanupRetry, testQueuedRecovery, testRunningProbe, testSlowPanel, testStartDelivery } from './save-recovery.mjs';
 import { testDirectInline, testDirectPermission, testListCapture, testListFiles, testListFilters, testListLive, testListOwner, testProgressUpdates } from './list-actions.mjs';
 import { createServer } from 'node:http';
+import { gzipSync } from 'node:zlib';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -164,6 +165,10 @@ function media(req, res) {
       bytes = Buffer.from(fragments[0]);
       if (attempt === 1) bytes = bytes.subarray(0,-7);
       else bytes.writeUInt32BE(0, bytes.readUInt32BE(0));
+    } else if (leaf === '1.m4s' && attempt === 1) {
+      const mdat = fragments[1].readUInt32BE(0);
+      bytes = Buffer.from(fragments[1].subarray(0,mdat + 8));
+      bytes.writeUInt32BE(8,mdat);
     } else bytes = fragments[Number(leaf[0])];
     res.writeHead(200, {'Content-Type':'video/mp4'}).end(bytes);
     return;
@@ -212,7 +217,13 @@ function media(req, res) {
       return;
     }
     const bytes = source[kind === 'audio' && scenario !== 'missingtrack' ? 'audio' : 'video'][leaf === 'init.mp4' ? 'init' : 'media'];
-    const send = () => res.writeHead(200, { 'Content-Length': bytes.length, 'Content-Type': 'video/mp4' }).end(bytes);
+    // Both player-reading routes receive decoded bytes, while CORS exposes only the compressed length.
+    const compressed = ['wildcard','framed'].includes(scenario);
+    const body = compressed ? gzipSync(bytes) : bytes;
+    const send = () => {
+      if (compressed) res.setHeader('Content-Encoding','gzip');
+      res.writeHead(200, { 'Content-Length': body.length, 'Content-Type': 'video/mp4' }).end(body);
+    };
     if (leaf === 'seg.m4s' && releases.has(scenario) && !midTransfer.has(scenario)) releases.get(scenario).then(send);
     else send();
   }
@@ -463,11 +474,38 @@ try {
   });
   const downloadCount = () => worker.evaluate(async () => (await chrome.downloads.search({})).length);
   const cases = process.env.HLS_TEST_CASES?.split(',') || ['playback','moduleupdate','updateretry','retryengine','retrychoice','retrysavehandoff','retryadmission','retrycancelsave','listprogress','listfilters','directinline','directpermission','slowpanel','cleanupretry','queuerecovery','fragmentcheck','segment403','gapauto637','missingtrack','shortsound',...qualityModes,...damagedModes,'listlive','listfiles','listowner','listnative','listcapture','savelimit','wildcard','exact','private','framed','framedlegacy','parallel','latefolder','repeatname','nativefilename','observedfilename','cancelpicker','singlelive','partialicon','framedoff','topplayer','livestopinline','off','denied','frameddenied','ownerclosed','manual','live','publicframed', ...midTransfer,'preset','fileintegrity','nativefirst','folderpresets',
-    'detectroute','queueleave','queueclose','queuereload','readyroute','folderreply',...lostReplyCases,'pickerabort','directbody',...tsCases,...tsRecoveryCases,'probebegin','probefetch','probequeue','probecommit','probeorphan','startunsent','startack','startunavailable','panelconnection','panelreload'];
+    'detectroute','queueleave','queueclose','queuereload','readyroute','folderreply',...lostReplyCases,'pickerabort','directbody','emptysource',...tsCases,...tsRecoveryCases,'probebegin','probefetch','probequeue','probecommit','probeorphan','startunsent','startack','startunavailable','panelconnection','panelreload'];
   for (const mode of cases) {
     if (mode === 'playback') { await testSavedPlayback(context,base); continue; }
     if (mode === 'moduleupdate') { await testModuleUpdate({context,base,cdn,project,extension}); continue; }
     await worker.evaluate(seedFolderSetting);
+    if (mode === 'emptysource') {
+      const original = await context.newPage(), chooser = await context.newPage();
+      try {
+        await original.goto(top + '/file-watch?case=emptysource');
+        await original.evaluate(() => {
+          const video = document.createElement('video');
+          video.preload = 'none';
+          video.innerHTML = '<source src="" type="video/mp4"><source src="  " type="video/mp4"><source src="/clip.mp4" type="video/mp4">';
+          document.body.append(video);
+        });
+        const tabId = await worker.evaluate(async url => (await chrome.tabs.query({url}))[0].id, original.url());
+        await chooser.goto(base + '/popup.html?tab=' + tabId);
+        await chooser.locator('#files li').first().waitFor();
+        assert.equal(await chooser.locator('#files li').count(), 1, 'an unfilled source must not become the page URL');
+        await chooser.close();
+        await startFromToolbar(original, tabId);
+        const queue = await openViewer(original,tabId);
+        try {
+          await queue.locator('#phase[data-state="ready"]').waitFor();
+          await queue.locator('#save').click();
+          await queue.locator('#phase[data-state="saved"]').waitFor();
+          assert.deepEqual(await lastNative(), Buffer.concat([source.video.init,source.video.media]));
+        } finally { await queue.close(); }
+      } finally { await original.close(); if (!chooser.isClosed()) await chooser.close(); }
+      console.log('blank video sources left a single one-click download with exact movie bytes');
+      continue;
+    }
     if (['startunsent','startack','startunavailable'].includes(mode)) {
       const folder = 'start-'+mode;
       await worker.evaluate(seedFolderSetting,{name:folder});
@@ -784,9 +822,9 @@ try {
       const bytes = await lastNative();
       assert.deepEqual(bytes, Buffer.concat([source.video.init, ...fragments]));
       if (process.env.HLS_KEEP_OUTPUT) await writeFile(path.join(scratch,'fragmentcheck.mp4'), bytes);
-      for (const leaf of ['init.mp4','0.m4s']) assert.equal(requests.filter(r => r.scenario === mode && r.leaf === leaf).length, 2);
+      for (const leaf of ['init.mp4','0.m4s','1.m4s']) assert.equal(requests.filter(r => r.scenario === mode && r.leaf === leaf).length, 2);
       await index.close(); await original.close();
-      console.log('retook the truncated initialization and media once, corrected a zero-size mdat, and saved all three fragments intact');
+      console.log('retried short and empty fragments, corrected an open-ended mdat, and saved all three fragments intact');
       continue;
     }
     if (mode === 'cleanupretry') {
@@ -1155,6 +1193,7 @@ try {
         assert.equal(await original.locator('link[href="/site-icons/small.svg"]').getAttribute('media'),null);
         assert.equal(await original.title(),mode === 'framed' ? 'Local player test' : '再描画後の動画タイトル');
       }
+      if (mode === 'framed') await checkSavedPair(bytes,source);
       assert.ok(bytes.length>1000); await writeFile(path.join(scratch,mode+'.mp4'),bytes);
       assert.equal(createdManagers,before,'source Save creates no queue tab');
       assert.equal(watchLoads.get(mode),1); await original.close();
@@ -1400,6 +1439,7 @@ try {
       await queue.locator('#phase[data-state="saved"]').waitFor();
       assert.ok((await queue.title()).startsWith('保存済み · '));
       const bytes = await lastNative(mode === 'nativefilename' ? '動画テスト 日本語.mp4' : undefined);
+      if (mode === 'wildcard') await checkSavedPair(bytes,source);
       if (mode === 'observedfilename') {
         const [item] = await worker.evaluate(() => chrome.downloads.search({orderBy:['-startTime'],limit:1}));
         assert.equal(item.mime,'video/mp4');

@@ -4,6 +4,7 @@ import { capturePair } from './renditions.mjs';
 import { queuePlayer } from './queue-player.mjs';
 import { requireOrigins } from './jobs.mjs';
 import { safeName, timeLabel, writeMediaBlocks } from './media.mjs';
+import { canCheckBodyLength } from './http-body.mjs';
 import { exportTsAsMp4 } from './mp4.mjs';
 import { checkMp4FileDuration } from './mp4-duration.mjs';
 import { Mp4MergeError } from './mp4-merge-compat.mjs';
@@ -73,7 +74,7 @@ async function direct(job, writer, signal, report, authorize) {
       }
       expected = total;
     }
-    const length = !response.headers.get('content-encoding') && expected;
+    const length = canCheckBodyLength(response) && expected;
     const extension = Object.hasOwn(mimeExtensions,type) ? mimeExtensions[type] : job.extension || 'bin';
     const boxes = extension === 'mp4' ? mp4BoxReader('file') : null;
     const reader = response.body.getReader();

@@ -1,5 +1,6 @@
 import { incompletePart, mp4BoxReader } from './mp4-boxes.mjs';
 import { httpUrl, timeLabel } from './media.mjs';
+import { canCheckBodyLength } from './http-body.mjs';
 
 function attrs(line) {
   const result = {};
@@ -54,17 +55,18 @@ export function parsePlaylist(text, base, followingLive = false, allowGaps = fal
     throw new Error('暗号化されたHLSはファイル保存の対象外です。');
   }
   if (lines.some(line => line.startsWith('#EXT-X-STREAM-INF:'))) {
+    const records = lines.filter(line => !line.startsWith('#') || line.startsWith('#EXT'));
     const renditions = lines.filter(line => line.startsWith('#EXT-X-MEDIA:')).map(attrs);
     const variants = [];
-    for (const [i, line] of lines.entries()) {
+    for (const [i, line] of records.entries()) {
       if (!line.startsWith('#EXT-X-STREAM-INF:')) continue;
       const a = attrs(line);
       const sound = rendition(a.AUDIO, 'AUDIO', renditions);
       const image = rendition(a.VIDEO, 'VIDEO', renditions);
       if ((a.AUDIO && !sound) || (a.VIDEO && !image)) continue;
       if (!a.RESOLUTION && a.CODECS?.split(',').every(codec => /^(?:mp4a|aac|ac-3|ec-3|opus|flac)/i.test(codec.trim()))) continue;
-      if (!lines[i + 1] || lines[i + 1].startsWith('#')) throw new Error('画質別の配信URLが見つかりません。');
-      const main = resolveUri(lines[i + 1], base);
+      if (!records[i + 1] || records[i + 1].startsWith('#')) throw new Error('画質別の配信URLが見つかりません。');
+      const main = resolveUri(records[i + 1], base);
       const url = image?.URI ? resolveUri(image.URI, base) : main;
       const audioUrl = sound?.URI ? resolveUri(sound.URI, base) : main;
       const variant = { url, bandwidth: Number(a.BANDWIDTH) || 0, resolution: a.RESOLUTION || '' };
@@ -80,10 +82,9 @@ export function parsePlaylist(text, base, followingLive = false, allowGaps = fal
       if (resolved) members.add(resolved.href);
     }
     for (const rendition of renditions) noteMember(rendition.URI);
-    for (const [i, line] of lines.entries()) {
-      if (line.startsWith('#EXT-X-STREAM-INF:') && lines[i + 1] && !lines[i + 1].startsWith('#')) {
-        noteMember(lines[i + 1]);
-      }
+    for (const [i, line] of records.entries()) {
+      if (line.startsWith('#EXT-X-I-FRAME-STREAM-INF:')) noteMember(attrs(line).URI);
+      else if (line.startsWith('#EXT-X-STREAM-INF:') && records[i + 1] && !records[i + 1].startsWith('#')) noteMember(records[i + 1]);
     }
     return { variant: variants[0], variants, members };
   }
@@ -317,7 +318,7 @@ async function copyPart(part, format, writer, signal, checkAccess, fetchResource
     const length = response.headers.get('content-length');
     let expected = null;
     if (ranged) expected = part.end - part.start + 1;
-    else if (length !== null && !response.headers.has('content-encoding')) expected = Number(length);
+    else if (length !== null && canCheckBodyLength(response)) expected = Number(length);
     if ((expected !== null && total !== expected) || (detected === 'ts' && total % 188 !== 0)) throw incompletePart();
     const openEndedSize = openEndedAt === undefined ? 0 : total - openEndedAt;
     if (openEndedSize && openEndedSize <= 0xffffffff) {

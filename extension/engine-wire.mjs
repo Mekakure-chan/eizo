@@ -33,7 +33,7 @@ export function readOverPort(deliver, signal, lost, lifetime) {
           pull() { return new Promise(resolve => { pulling = resolve; arm(); port.postMessage({ type: 'pull' }); }); },
           cancel() { close(); }
         }, { highWaterMark: 0 });
-        resolve({ status: data.status, ok: data.status >= 200 && data.status < 300, url: data.url,
+        resolve({ status: data.status, ok: data.status >= 200 && data.status < 300, url: data.url, type: data.responseType,
           headers: new Headers(data.headers), fromPlayer: data.fromPlayer, body: stream });
       } else if (data.type === 'chunk') { body.enqueue(data.bytes); pulling?.(); pulling = null; }
       else if (data.type === 'end') { body.close(); close(); }

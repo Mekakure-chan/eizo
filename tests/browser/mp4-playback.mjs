@@ -1,5 +1,35 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
+import {BlobSource, EncodedPacketSink, Input, MP4} from '../../extension/vendor/mediabunny-1.66.2.mjs';
+
+export async function checkSavedPair(bytes, sources) {
+  const open = parts => new Input({source:new BlobSource(new Blob(parts)), formats:[MP4]});
+  const packets = async (input, kind) => {
+    const track = kind === 'video' ? await input.getPrimaryVideoTrack() : await input.getPrimaryAudioTrack();
+    assert.ok(track, 'missing ' + kind + ' track');
+    const result = [];
+    for await (const packet of new EncodedPacketSink(track).packets()) result.push(packet);
+    return result;
+  };
+  const saved = open([bytes]);
+  let shift;
+  try {
+    for (const kind of ['video','audio']) {
+      const original = open([sources[kind].init,sources[kind].media]);
+      try {
+        const before = await packets(original,kind), after = await packets(saved,kind);
+        assert.ok(before.length > 0);
+        assert.equal(after.length,before.length);
+        shift ??= after[0].timestamp - before[0].timestamp;
+        for (const [i, packet] of after.entries()) {
+          assert.deepEqual(packet.data,before[i].data);
+          assert.ok(Math.abs(packet.timestamp - before[i].timestamp - shift) < .001);
+          assert.ok(Math.abs(packet.duration - before[i].duration) < .001);
+        }
+      } finally { original.dispose(); }
+    }
+  } finally { saved.dispose(); }
+}
 
 export async function testSavedPlayback(context, base) {
   const fixtures = await Promise.all(['three-segments.ts','video-fragments.mp4','audio-fragments.mp4','video-only.ts']

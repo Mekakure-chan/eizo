@@ -18,7 +18,7 @@
       try {
         const r = await fetch(url, { signal, mode:'cors', credentials:'omit', cache:msg.fresh ? 'no-store' : 'default',
           headers:msg.range ? { Range:msg.range } : {} });
-        return { status:r.status, url:r.url, headers:r.headers, body:r.body, fromPlayer:true };
+        return { status:r.status, url:r.url, type:r.type, headers:r.headers, body:r.body, fromPlayer:true };
       } catch (error) {
         if (signal.aborted) throw error;
         throw Object.assign(new Error(url.host + ' の応答をプレーヤー経由で読み取れません。'), { pageReadFailed:true });

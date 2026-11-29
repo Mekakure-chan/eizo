@@ -44,7 +44,7 @@
         const value = response.headers.get(name);
         if (value !== null) headers[name] = value;
       }
-      port.postMessage({type:'head', status:response.status, url:response.url, fromPlayer:!!response.fromPlayer, headers});
+      port.postMessage({type:'head', status:response.status, url:response.url, responseType:response.type, fromPlayer:!!response.fromPlayer, headers});
     } catch (error) { fail(error); }
     return finished;
   };

@@ -1,10 +1,28 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { hostPattern, safeName, timeLabel, videosFrom, providerHints } from '../extension/media.mjs';
+import { canCheckBodyLength } from '../extension/http-body.mjs';
 import { parsePlaylist } from '../extension/hls.mjs';
 
 const base = 'https://cdn.example/a/master.m3u8?token=demo';
 const parse = text => parsePlaylist('#EXTM3U\n' + text, base);
+
+test('byte-length checks distinguish decoded responses from a filtered or older player response', () => {
+  const check = (type, headers, fromPlayer) => canCheckBodyLength({type,headers:new Headers(headers),fromPlayer});
+  assert.equal(check('basic',{}), true);
+  assert.equal(check('basic',{'Content-Encoding':'gzip'}), false);
+  assert.equal(check('cors',{'Content-Length':'100'}), false);
+  assert.equal(check('cors',{'Content-Encoding':'identity'}), true);
+  assert.equal(check(undefined,{},true), false);
+});
+
+test('multiple comments between a video variant and its URI keep the selected audio group', () => {
+  const tags = '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",DEFAULT=YES,URI="audio.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=100,AUDIO="a"\n';
+  const {variant} = parse(tags + '# label\n\n# another label\nvideo.m3u8');
+  assert.equal(variant.url,new URL('video.m3u8',base).href);
+  assert.equal(variant.audio.url,new URL('audio.m3u8',base).href);
+  assert.throws(() => parse(tags + '# no URI\n#EXT-X-STREAM-INF:BANDWIDTH=50\nother.m3u8'),/配信URL/);
+});
 
 test('HTML video sources retain signed URLs and deduplicate across reports', () => {
   const url = 'https://cdn.example/clip?key=a%2Fb';

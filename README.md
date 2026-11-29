@@ -12,7 +12,7 @@
 
 ## Chromeに追加する
 
-現在の配布版は1.6.24です。旧版のZIPも各リリースの「Assets」からダウンロードできます。[最新版のZIP](https://github.com/Mekakure-chan/eizo/releases/download/v1.6.24/eizo-1.6.24-windows-ja.zip) · [過去のリリース](https://github.com/Mekakure-chan/eizo/releases)
+現在の配布版は1.6.25です。旧版のZIPも各リリースの「Assets」からダウンロードできます。[最新版のZIP](https://github.com/Mekakure-chan/eizo/releases/download/v1.6.25/eizo-1.6.25-windows-ja.zip) · [過去のリリース](https://github.com/Mekakure-chan/eizo/releases)
 
 1. ダウンロードしたZIPを、使い続けるフォルダーにすべて展開します。同梱の `使い方.html` を開くと、この案内をオフラインでも読めます。
 2. デスクトップ版Chrome（109以降）で `chrome://extensions` を開き、右上の **デベロッパー モード** をオンにします。

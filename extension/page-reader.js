@@ -29,7 +29,7 @@
             const value = response.headers.get(name);
             if (value !== null) headers[name] = value;
           }
-          send({ type: 'head', url: response.url, status: response.status, headers });
+          send({ type: 'head', url: response.url, status: response.status, responseType: response.type, headers });
         } else if (msg.type === 'read' && opened && !reading) {
           reading = true;
           if (!remainder?.length) remainder = (await reader?.read())?.value;
