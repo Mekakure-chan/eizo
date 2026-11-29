@@ -18,7 +18,9 @@ export function loseFinishedReply() {
       await send(...original);
       return snapshot;
     }
-    if (msg?.destination === 'hls-host' && localStorage.getItem('fixture-lost-finish') === msg.id+'|'+key) {
+    const format = localStorage.getItem('fixture-finish-format');
+    if (msg?.destination === 'hls-host' && localStorage.getItem('fixture-lost-finish') === msg.id+'|'+key &&
+        (!format || msg.state?.output?.extension === format)) {
       localStorage.removeItem('fixture-lost-finish');
       const delivery = localStorage.getItem('fixture-finish-delivery');
       if (delivery === 'delayed') delayed = args;

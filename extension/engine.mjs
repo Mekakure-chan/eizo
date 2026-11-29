@@ -82,9 +82,13 @@ async function writeDestination(page, saving, ext, folder, signal, rpc, write) {
 }
 
 async function save(page, ready, raw, folderOnly, tsMode, signal, rpc, write) {
-  const ext = raw && ready.output.raw ? 'ts' : ready.output.extension;
+  const sourceExtension = ready.output.extension;
   ready = {...ready,folderPermission:false,backgroundSave:false,saveStage:null,progressDetail:null,destinationName:null};
-  if (ready.tsFallback === 'ask') ready.tsFallback = 'accepted';
+  if (ready.output.raw && (raw || ready.tsFallback === 'ask')) {
+    ready.tsFallback = 'accepted';
+    ready.output = {...ready.output,extension:'ts'};
+  }
+  const ext = ready.output.extension;
   let folder, releaseSlot, saved, phase = 'ready';
   try {
     // Both formats belong to the same save, with one writer slot and one destination.
@@ -96,7 +100,7 @@ async function save(page, ready, raw, folderOnly, tsMode, signal, rpc, write) {
       return;
     }
     const saving = {...ready,phase:'saving',backgroundSave:true,destinationName:target ? folderLabel(settings,target) : null};
-    if (!await write({...saving,phase:'saveQueued',text:saveWaitText,progress:null},phase)) return;
+    if (!await write({...saving,phase:'saveQueued',text:saveWaitText,progress:null},phase,sourceExtension)) return;
     phase = 'saveQueued';
     releaseSlot = await acquireSaveSlot(signal);
     signal.throwIfAborted();
@@ -105,7 +109,7 @@ async function save(page, ready, raw, folderOnly, tsMode, signal, rpc, write) {
     }
     const writing = {...saving,saveStage:folder ? null : 'preparing',progress:0,
       text:folder ? storageSaveText : '保存先を選ぶ前に、動画ファイルを準備しています。'};
-    if (!await write(writing,phase)) return;
+    if (!await write(writing,phase,ext)) return;
     phase = 'saving';
     try {
       saved = await writeDestination(page,writing,ext,folder,signal,rpc,write);
@@ -119,7 +123,7 @@ async function save(page, ready, raw, folderOnly, tsMode, signal, rpc, write) {
       }
       ready = {...ready,tsFallback:'auto',output:{...ready.output,extension:'ts'}};
       const rawSave = {...writing,tsFallback:'auto',output:ready.output,text:'取得済みの動画を元のTS形式で保存しています。'};
-      if (!await write(rawSave,phase)) return;
+      if (!await write(rawSave,phase,ext)) return;
       saved = await writeDestination(page,rawSave,'ts',folder,signal,rpc,write);
     }
   } catch (error) {
@@ -140,15 +144,21 @@ async function save(page, ready, raw, folderOnly, tsMode, signal, rpc, write) {
   if (saved && await write(saved,'saving')) await dropFiles(page.run).catch(() => {});
 }
 
-async function publishCompletion(rpc, state, expectedPhase) {
+async function publishCompletion(rpc, request) {
+  const {state,expectedPhase,expectedExtension} = request;
+  const acquired = state.phase === 'ready' && ['fetching','recording'].includes(expectedPhase);
   let lastError;
   for (let attempt = 0; attempt < 2; attempt++) {
-    try { if (await rpc('write',{state,expectedPhase})) return true; }
-    catch (error) { lastError = error; }
-    // A delayed first write can win the race against the conditional retry.
+    try {
+      if (await rpc('write',request)) return true;
+      if (!lastError) return false;
+    } catch (error) { lastError = error; }
     const current = await rpc('state');
-    if (current.phase === state.phase || (state.phase === 'ready' && ['saveQueued','saving','saved'].includes(current.phase))) return true;
-    if (current.phase !== expectedPhase || !lastError) return false;
+    if (current.phase === state.phase && (!expectedExtension ||
+        (current.output?.extension === state.output.extension && current.backgroundSave === state.backgroundSave))) return true;
+    // Only a completed acquisition can have moved on to the next save before its reply arrived.
+    if (acquired && ['saveQueued','saving','saved'].includes(current.phase)) return true;
+    if (current.phase !== expectedPhase || (expectedExtension && current.output?.extension !== expectedExtension)) return false;
   }
   throw lastError;
 }
@@ -157,10 +167,12 @@ async function perform({page,action,raw,folderCheck,tsMode}, controller, stop) {
   const key = {id:page.id,run:page.run};
   const rpc = (op, data) => host(op,{...key,...data});
   let previousWrite = Promise.resolve();
-  function write(state, expectedPhase) {
-    const completion = state.phase === 'saved' || state.phase === 'mergeFailed' ||
-      (state.phase === 'ready' && (['fetching','recording'].includes(expectedPhase) || state.tsFallback === 'ask'));
-    const pending = previousWrite.then(() => completion ? publishCompletion(rpc,state,expectedPhase) : rpc('write',{state,expectedPhase}));
+  function write(state, expectedPhase, expectedExtension) {
+    const request = {state,expectedPhase,expectedExtension};
+    const completion = expectedExtension || state.phase === 'saved' || state.phase === 'mergeFailed' ||
+      (state.phase === 'canceled' && expectedPhase === 'ready') ||
+      (state.phase === 'ready' && ['fetching','recording','saveQueued','saving'].includes(expectedPhase));
+    const pending = previousWrite.then(() => completion ? publishCompletion(rpc,request) : rpc('write',request));
     previousWrite = pending.catch(() => {});
     return pending;
   }

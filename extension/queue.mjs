@@ -156,10 +156,11 @@ function changeState(id, run, choose) {
   });
 }
 
-export function writeRunState(id, run, next, expectedPhase) {
+export function writeRunState(id, run, next, expectedPhase, expectedExtension) {
   return changeState(id,run,(_page,state) => {
     // Only a command that claims this waiting phase can start, cancel or exhaust it.
     if (state?.phase === 'updateRetry' && (expectedPhase !== 'updateRetry' || state.run !== run)) return false;
+    if (expectedExtension && state?.output?.extension !== expectedExtension) return false;
     return (!expectedPhase || state?.phase === expectedPhase) && next;
   });
 }

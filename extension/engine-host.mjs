@@ -313,7 +313,7 @@ async function fromEngine(msg) {
   if (msg.op === 'state') return state;
   if (msg.op === 'gap-setting') return readGapPreference(page.incognito);
   if (msg.op === 'write') {
-    const next = await writeRunState(page.id,page.run,msg.state,msg.expectedPhase);
+    const next = await writeRunState(page.id,page.run,msg.state,msg.expectedPhase,msg.expectedExtension);
     if (next) present(page,next);
     return !!next;
   }

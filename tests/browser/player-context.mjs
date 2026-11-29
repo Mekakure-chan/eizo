@@ -6,6 +6,7 @@ import { testModuleUpdate } from './module-update.mjs';
 import { testDetectionNavigation, testQueueDeparture, testReadyQueueNavigation } from './navigation.mjs';
 import { testSourcePanelReload, testSourcePanelConnection } from './source-panel.mjs';
 import { serveTsFixture, testTsFallback, tsCases } from './ts-fallback.mjs';
+import { testTsSaveRecovery, tsRecoveryCases } from './ts-save-recovery.mjs';
 import { testSavedPlayback } from './mp4-playback.mjs';
 import { testUpdateRetry } from './update-retry.mjs';
 import { testRetryRecovery } from './retry-recovery.mjs';
@@ -461,11 +462,16 @@ try {
   });
   const downloadCount = () => worker.evaluate(async () => (await chrome.downloads.search({})).length);
   const cases = process.env.HLS_TEST_CASES?.split(',') || ['playback','moduleupdate','updateretry','retryengine','retrychoice','retrysavehandoff','retryadmission','retrycancelsave','listprogress','listfilters','directinline','directpermission','slowpanel','cleanupretry','queuerecovery','fragmentcheck','segment403','gapauto637','missingtrack','shortsound',...qualityModes,...damagedModes,'listlive','listfiles','listowner','listnative','listcapture','savelimit','wildcard','exact','private','framed','framedlegacy','parallel','latefolder','repeatname','nativefilename','observedfilename','cancelpicker','singlelive','partialicon','framedoff','topplayer','livestopinline','off','denied','frameddenied','ownerclosed','manual','live','publicframed', ...midTransfer,'preset','fileintegrity','nativefirst','folderpresets',
-    'detectroute','queueleave','queueclose','queuereload','readyroute','folderreply',...lostReplyCases,'pickerabort','directbody',...tsCases,'panelconnection','panelreload'];
+    'detectroute','queueleave','queueclose','queuereload','readyroute','folderreply',...lostReplyCases,'pickerabort','directbody',...tsCases,...tsRecoveryCases,'panelconnection','panelreload'];
   for (const mode of cases) {
     if (mode === 'playback') { await testSavedPlayback(context,base); continue; }
     if (mode === 'moduleupdate') { await testModuleUpdate({context,base,cdn,project,extension}); continue; }
     await worker.evaluate(seedFolderSetting);
+    if (tsRecoveryCases.includes(mode)) {
+      await testTsSaveRecovery({mode,context,base,top,worker,nextQueue,until,bytes:tsFixture,
+        allowSave:allow => session.send('Browser.setDownloadBehavior',{behavior:allow ? 'allow' : 'deny',downloadPath:downloads})});
+      console.log(mode,'verified queue state, TS bytes and temporary storage'); continue;
+    }
     if (tsCases.includes(mode)) {
       await testTsFallback({mode,context,base,top,worker,until,startFromToolbar,panelView,clickPanel,nextQueue,bytes:tsFixture,useChromeFilename,lastNative,downloadCount}); continue;
     }

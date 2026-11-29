@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { detachedState, handleQueueRequest, keepsPlace, pageId, readEntry, recoverManagerState, tsFallbackKey, tsFallbackMode, writeState } from '../extension/queue.mjs';
+import { detachedState, handleQueueRequest, keepsPlace, pageId, readEntry, recoverManagerState, tsFallbackKey, tsFallbackMode, writeRunState, writeState } from '../extension/queue.mjs';
 import { Mp4MergeError, mp4StatusText } from '../extension/mp4-merge-error.mjs';
 import { tsConversionFailure } from '../extension/queue-transfer.mjs';
 
@@ -25,6 +25,23 @@ test('an earlier module mismatch shows the available recovery action without cha
   for (const text of ['配信元が動画区間の取得を拒否しました（HTTP 403）。','結合に失敗しました。',undefined]) {
     assert.equal(mp4StatusText({phase:'failed',text}),text);
   }
+});
+
+test('a delayed MP4 to TS handoff cannot rewind a TS file already being committed', async () => {
+  const id = await pageId('https://example.test/ts-save'), run = crypto.randomUUID();
+  const key = 'download-state:'+id;
+  const data = {['download-page:'+id]:{id,run},[key]:{phase:'saving',run,output:{extension:'mp4'}}};
+  globalThis.chrome = {storage:{session:{
+    get:async keys => Object.fromEntries(keys.map(k => [k,data[k]])),
+    set:async patch => Object.assign(data,patch)
+  }}};
+  try {
+    const startTs = {phase:'saving',output:{extension:'ts'},saveStage:null};
+    assert.ok(await writeRunState(id,run,startTs,'saving','mp4'));
+    assert.ok(await writeRunState(id,run,{...startTs,saveStage:'committing'},'saving'));
+    assert.equal(await writeRunState(id,run,startTs,'saving','mp4'),false);
+    assert.equal(data[key].saveStage,'committing');
+  } finally { delete globalThis.chrome; }
 });
 
 test('the full original page selects its queue even when a media URL changes', async () => {

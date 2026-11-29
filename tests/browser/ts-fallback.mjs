@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { seedFolderSetting } from './folder-presets.mjs';
 
 export const tsCases = ['tsstop','tsmanual','tsaskyes','tsaskno','tsauto','tsnative','tshealthy'];
+const segmentReads = new Map();
+export const tsSegmentReads = mode => segmentReads.get(mode) || 0;
 
 export function serveTsFixture(res, pathname, video) {
   const leaf = pathname.split('/').at(-1);
@@ -11,6 +13,8 @@ export function serveTsFixture(res, pathname, video) {
       '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.5,\nfirst.ts\n'+extra+'#EXT-X-ENDLIST\n');
     return;
   }
+  const mode = pathname.split('/').at(-2);
+  segmentReads.set(mode,tsSegmentReads(mode)+1);
   const packet = Buffer.alloc(188,0xff);
   packet.set([0x47,0x1f,0xff,0x10]);
   const bytes = leaf === 'first.ts' ? video : packet;
