@@ -1,5 +1,6 @@
 import './serve-read.js';
 import { mp4StatusText } from './mp4-merge-error.mjs';
+import { hasSaveSpaceWarning } from './storage-space.mjs';
 import { hostPattern, httpUrl } from './media.mjs';
 import { openSourceChoices, requireOrigins } from './jobs.mjs';
 import { dropFiles, runLock } from './queue-files.mjs';
@@ -114,6 +115,7 @@ function present(page, state) {
 
 async function sendView(page, state) {
   const phase = state.phase;
+  const spaceBlocked = hasSaveSpaceWarning(state);
   let hint = mp4StatusText(state), caption = phaseLabel(state);
   if (phase === 'fetching' || phase === 'saving') {
     const count = Number.isFinite(state.progress) ? Math.round(state.progress * 100) + '%' : state.progressDetail;
@@ -127,7 +129,7 @@ async function sendView(page, state) {
     if (state.folderPermission) {
       caption = '保存先の許可待ち';
       hint = 'ダウンロード一覧で「自動保存を許可」を押してください。このタブは閉じられます。';
-    } else {
+    } else if (!spaceBlocked) {
       const later = 'このタブを閉じても「ダウンロード一覧」から保存できます。';
       hint = (state.tsFallback || state.output?.interruption || state.text?.startsWith('保存')) && hint ? hint + ' ' + later : later;
     }
@@ -137,7 +139,7 @@ async function sendView(page, state) {
   if (phase === 'saveQueued') hint += ' このタブを閉じても順番待ちは続きます。';
   if (phase === 'saving' && !['choosing','preparing'].includes(state.saveStage)) hint += ' このタブを閉じても保存は続きます。';
   await chrome.tabs.sendMessage(page.job.tabId, {op:'source-view', id:page.id, run:page.run, started:page.started, url:page.sourceUrl,
-    phase, caption, hint, tsFallback:state.tsFallback, progress:state.progress, progressAt:state.progressAt, partial:!!state.output?.interruption, folderPermission:!!state.folderPermission,
+    phase, caption, hint, spaceBlocked, tsFallback:state.tsFallback, progress:state.progress, progressAt:state.progressAt, partial:!!state.output?.interruption, folderPermission:!!state.folderPermission,
     live:!!state.live, saveStage:state.saveStage, sourceProblem:!!state.sourceProblem, canSkip:!!state.canSkip, inlineSave:true}, {documentId:page.job.sourceDoc});
 }
 

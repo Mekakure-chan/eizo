@@ -1,5 +1,6 @@
 import './tab-status.js';
 import { mp4StatusText } from './mp4-merge-error.mjs';
+import { hasSaveSpaceWarning, saveSpaceWarning } from './storage-space.mjs';
 import { httpUrl, timeLabel } from './media.mjs';
 import { acquireRun } from './acquire-run.mjs';
 import { openSourceChoices } from './jobs.mjs';
@@ -58,6 +59,7 @@ function notice(error) {
 }
 function saveLabel() {
   if (state?.phase === 'ready' && state.tsFallback && !state.folderPermission) return 'TSで保存';
+  if (hasSaveSpaceWarning(state) && !state.folderPermission) return '保存を再試行';
   return !preferredFolder ? '保存' : state?.phase === 'ready' && state.folderPermission ? '保存先を再許可して保存' : '保存して閉じる';
 }
 async function saveWaiting() {
@@ -106,6 +108,8 @@ function renderCurrent() {
   $('kind').textContent = typeNames[job.kind] + (job.label && job.label !== current.title ? ' · ' + job.label : '');
   link($('original'), current);
   $('phase').dataset.state = phase;
+  const spaceBlocked = hasSaveSpaceWarning(state);
+  $('phase').toggleAttribute('data-space',spaceBlocked);
   $('phase').dataset.group = queueGroup(state);
   const recordHint = $('format').length ? '録画形式を選んで「録画を開始」を押してください。' : 'このブラウザーで利用できる録画形式がありません。';
   $('status').textContent = mp4StatusText(state) || (phase === 'setup' ? recordHint : '開始を待っています…');
@@ -120,7 +124,7 @@ function renderCurrent() {
   $('percent').textContent = percent;
   const amount = percent || (moving && state.progressDetail);
   tabIndicator ??= globalThis.embeddedVideoTabIndicator();
-  tabIndicator.show({...state, folderPermission:folderBlocked, partial:!!output?.interruption}, override => {
+  tabIndicator.show({...state, spaceBlocked, folderPermission:folderBlocked, partial:!!output?.interruption}, override => {
     const caption = folderBlocked ? '保存先の許可待ち' : override || phaseLabel(state);
     $('phase').textContent = caption;
     const title = (amount ? amount + ' ' : '') + caption + ' · ' + current.title;
@@ -331,7 +335,7 @@ async function save(raw) {
   }
   // Finish the TS conversion before asking for a filename, so a failed MP4 never opens a save dialog.
   if (current.runner === 'engine' || state.output?.raw) return engineAction('save', raw);
-  const page = current, ready = state;
+  const page = current, ready = {...state,spaceBlocked:false};
   const ext = raw ? 'ts' : ready.output.extension;
   const filename = exportName(page,ready.output,ext);
   const controller = new AbortController();
@@ -375,8 +379,9 @@ async function save(raw) {
       await writeState(id,page.run,{phase:'interrupted',text:error.message,progress:null},phase);
       return;
     }
-    const text = error.name === 'AbortError' ? '保存をキャンセルしました。取得済みの動画は保存待ちです。' : '保存できませんでした。' + error.message;
-    await writeState(id,page.run,{...ready,text},phase);
+    const warning = saveSpaceWarning(error,'destination');
+    const text = warning || (error.name === 'AbortError' ? '保存をキャンセルしました。取得済みの動画は保存待ちです。' : '保存できませんでした。' + error.message);
+    await writeState(id,page.run,{...ready,text,spaceBlocked:!!warning},phase);
   } finally {
     controller.signal.removeEventListener('abort',cancelPicker);
     releaseSlot?.(); operation = null;

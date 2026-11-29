@@ -4,6 +4,7 @@ import { safeName, timeLabel, writeMediaBlocks } from './media.mjs';
 import { exportTsAsMp4 } from './mp4.mjs';
 import { checkMp4FileDuration } from './mp4-duration.mjs';
 import { stageFile } from './staging.mjs';
+import { isStorageFull, saveSpaceWarning } from './storage-space.mjs';
 import { capturePair } from './renditions.mjs';
 import { hlsFetchFor } from './page-request.mjs';
 import { acquireSaveSlot, commitStatus, saveWaitText, storageSaveText } from './save-folder.mjs';
@@ -150,7 +151,7 @@ async function acquire() {
       say(error.message, true);
       actions(...(sourceTab ? ['rescan', 'capture'] : ['retry']));
     } else {
-      say(error.name === 'QuotaExceededError' ? 'Chromeの一時保存領域が足りません。ディスクの空き容量を確認してください。' : error.message, true);
+      say(isStorageFull(error) ? 'Chromeの一時保存領域が足りません。空きを確保してから再取得してください。' : error.message, true);
       actions('retry');
       $('alternatives').open = true;
     }
@@ -200,7 +201,7 @@ async function exportFile(ext) {
     if (writer) await writer.abort().catch(() => {});
     ready();
     if (error.name === 'AbortError') say('保存をキャンセルしました。取得済みの動画はこのタブから保存できます。');
-    else { say(error.message, true); $('alternatives').open = true; }
+    else { say(saveSpaceWarning(error,'destination') || error.message, true); $('alternatives').open = true; }
   } finally { releaseSlot?.(); controller = null; }
 }
 

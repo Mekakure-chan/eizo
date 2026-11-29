@@ -4,10 +4,12 @@ import { dropFiles, removeExport, runLock, spool } from './queue-files.mjs';
 import { acquireSaveSlot, commitStatus, folderLabel, getFolderSettings, selectedFolder, reserveDestination, removeEmptyReservation, saveProgress, saveWaitText, storageSaveText } from './save-folder.mjs';
 import { enginePlayer, host } from './engine-player.mjs';
 import { matchesFolderCheck } from './queue.mjs';
+import { saveSpaceWarning } from './storage-space.mjs';
 
 const tasks = new Map();
 let idleTimer;
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+class SaveSpaceError extends Error {}
 
 async function browserSave(file, filename, ext, rpc, signal, onWriting) {
   const blob = URL.createObjectURL(new File([file], filename, {type:exportMime(ext)}));
@@ -44,11 +46,13 @@ async function browserSave(file, filename, ext, rpc, signal, onWriting) {
 async function writeDestination(page, saving, ext, folder, signal, rpc, write) {
   const filename = exportName(page,saving.output,ext);
   let writer, reserved, temporary = false;
+  let target = 'unknown';
   try {
     const output = await openExport(page.run,ext);
     signal.throwIfAborted();
     let file = folder ? null : output.file;
     if (!file) {
+      target = folder ? 'destination' : 'temporary';
       const handle = folder ? (reserved = await reserveDestination(folder,filename,signal)) : await spool(page.run,'export',true);
       temporary = !folder;
       writer = await handle.createWritable();
@@ -57,13 +61,17 @@ async function writeDestination(page, saving, ext, folder, signal, rpc, write) {
       }));
       if (saving.output.omittedRanges && Number.isFinite(duration)) saving.output = {...saving.output, duration};
       signal.throwIfAborted();
+      target = 'unknown';
       if (folder && !await write({...saving,...commitStatus},'saving')) throw new DOMException('保存が中断しました。','AbortError');
       signal.throwIfAborted();
+      target = folder ? 'destination' : 'temporary';
       await writer.close(); writer = null;
       if (temporary) file = await handle.getFile();
     }
     if (!folder) {
+      target = 'unknown';
       if (!await write({...saving,saveStage:'choosing',text:'Chromeで保存先を選んでください。',progress:null},'saving')) return;
+      target = 'destination';
       await browserSave(file,filename,ext,rpc,signal,() =>
         write({...saving,saveStage:null,text:storageSaveText,progress:null},'saving'));
     }
@@ -74,6 +82,10 @@ async function writeDestination(page, saving, ext, folder, signal, rpc, write) {
       ...(saving.output.omittedRanges ? {omittedRanges:saving.output.omittedRanges,
         sourceDuration:saving.output.sourceDuration, duration:saving.output.duration} : {}),
       closeViewer:folder ? page.owner : null, destinationName:saving.destinationName};
+  } catch (error) {
+    const warning = saveSpaceWarning(error, target, saving.destinationName);
+    if (warning) throw new SaveSpaceError(warning, {cause:error});
+    throw error;
   } finally {
     if (writer) await writer.abort().catch(() => {});
     if (reserved) await removeEmptyReservation(folder,reserved).catch(() => {});
@@ -83,7 +95,7 @@ async function writeDestination(page, saving, ext, folder, signal, rpc, write) {
 
 async function save(page, ready, raw, folderOnly, tsMode, signal, rpc, write) {
   const sourceExtension = ready.output.extension;
-  ready = {...ready,folderPermission:false,backgroundSave:false,saveStage:null,progressDetail:null,destinationName:null};
+  ready = {...ready,folderPermission:false,spaceBlocked:false,backgroundSave:false,saveStage:null,progressDetail:null,destinationName:null};
   if (ready.output.raw && (raw || ready.tsFallback === 'ask')) {
     ready.tsFallback = 'accepted';
     ready.output = {...ready.output,extension:'ts'};
@@ -132,9 +144,10 @@ async function save(page, ready, raw, folderOnly, tsMode, signal, rpc, write) {
     else {
       const folderPermission = !!folder && ['NotAllowedError','SecurityError'].includes(error.name);
       const canceled = error.name === 'AbortError' || /cancel(?:ed|led)/i.test(error.message);
+      const warning = error instanceof SaveSpaceError ? error.message : saveSpaceWarning(error);
       const text = folderPermission ? '保存先「' + folder.name + '」に書き込む許可が必要です。一覧の「自動保存を許可」か、個別キューの「保存先を再許可して保存」を押してください。'
-        : canceled ? '保存をキャンセルしました。取得済みの動画は保存待ちです。' : '保存できませんでした。' + error.message;
-      await write({...ready,text,folderPermission}, phase);
+        : warning || (canceled ? '保存をキャンセルしました。取得済みの動画は保存待ちです。' : '保存できませんでした。' + error.message);
+      await write({...ready,text,folderPermission,spaceBlocked:!!warning}, phase);
     }
     return;
   } finally {

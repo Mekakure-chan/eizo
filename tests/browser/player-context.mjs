@@ -48,13 +48,23 @@ await writeFile(path.join(scratch,'profile','Default','Preferences'),JSON.string
 const engineHtml = path.join(extension,'engine.html');
 await writeFile(engineHtml,(await readFile(engineHtml,'utf8')).replace('<head>', '<head><script src="fixture-engine.js"></script>'));
 await writeFile(path.join(extension,'fixture-engine.js'), `const write=FileSystemWritableFileStream.prototype.write;
+const fullTargets = new WeakSet();
 FileSystemWritableFileStream.prototype.write=async function(bytes) {
   const result=await write.call(this,bytes);
+  if (fullTargets.has(this) && bytes instanceof Uint8Array) {
+    fullTargets.delete(this);
+    throw new DOMException('The operation failed because it would cause the application to exceed its storage quota.','QuotaExceededError');
+  }
   if(bytes instanceof Uint8Array && bytes.length>=512) {const tail=bytes.subarray(-128);if(tail.every(b=>b===90)) window.partialVideoWritten=true; if(tail.every(b=>b===65)) window.partialAudioWritten=true;}
   return result;
 };
 const writable=FileSystemFileHandle.prototype.createWritable;
 FileSystemFileHandle.prototype.createWritable=function(...args) {
+  const full = localStorage.getItem('fixture-no-space');
+  if (full && (this.name === full || (full === '.mp4' && this.name.endsWith(full)))) {
+    localStorage.removeItem('fixture-no-space');
+    return writable.apply(this,args).then(stream=>{fullTargets.add(stream);return stream;});
+  }
   if(this.name==='export') localStorage.setItem('fixture-staged-exports',String(1+Number(localStorage.getItem('fixture-staged-exports'))));
   if(this.name.endsWith('.mp4') && localStorage.getItem('fixture-fail-next')) {localStorage.removeItem('fixture-fail-next');throw Error('テスト用の書き込み失敗');}return writable.apply(this,args);};
 const query=FileSystemDirectoryHandle.prototype.queryPermission;

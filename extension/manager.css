@@ -13,7 +13,7 @@
 #kind, .section-title span, #percent { font-variant-numeric: tabular-nums; }
 .current h2 { font-size: clamp(20px, 2.7vw, 27px); line-height: 1.48; overflow-wrap: anywhere; }
 .phase { font-size: 12px; font-weight: 700; padding: 3px 10px; color: var(--accent); background: var(--tint); border-radius: 4px; white-space: nowrap; }
-.phase[data-state="failed"], .phase[data-state="mergeFailed"], .phase[data-state="interrupted"] { color: var(--error); background: var(--canvas); }
+.phase[data-state="failed"], .phase[data-state="mergeFailed"], .phase[data-state="interrupted"], .phase[data-state="ready"][data-space] { color: var(--error); background: var(--canvas); }
 .source-link { display: inline-block; font-size: 13px; text-underline-offset: 3px; overflow-wrap: anywhere; max-width: 100%; }
 .current .source-link { margin-top: 7px; }
 .source-link::after { content: ' ↗'; }

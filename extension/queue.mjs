@@ -1,5 +1,6 @@
 import { httpUrl, timeLabel } from './media.mjs';
 import { blocksUpdateRetry, isAcquisitionUpdateFailure } from './update-retry.mjs';
+import { hasSaveSpaceWarning } from './storage-space.mjs';
 
 export const pagePrefix = 'download-page:';
 export const statusPrefix = 'download-state:';
@@ -34,6 +35,7 @@ export const phaseNames = {
   failed: 'エラー', mergeFailed: '結合に失敗しました', interrupted: '中断', canceled: 'キャンセル'
 };
 export function phaseLabel(state) {
+  if (hasSaveSpaceWarning(state)) return '空き容量不足で保存できません';
   if (state.tsFallback) {
     if (state.phase === 'mergeFailed') return '保存に失敗しました';
     if (state.phase === 'ready') return state.tsFallback === 'ask' ? 'TS保存の確認待ち' : 'TSの保存待ち';

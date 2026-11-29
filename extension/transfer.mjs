@@ -3,6 +3,7 @@ import { openSourceChoices, openTransfer, readJob, requireOrigins } from './jobs
 import { isSourceReadError, loadJobPlan, writeLivePlan, writePlan } from './hls.mjs';
 import { checkWholeHelper, downloadWhole, nativePermission } from './whole.mjs';
 import { hlsFetchFor } from './page-request.mjs';
+import { isStorageFull } from './storage-space.mjs';
 import { recordFormats, recordMime, recordVideo } from './recording.mjs';
 import { acquireSaveSlot, commitStatus, saveWaitText, storageSaveText } from './save-folder.mjs';
 
@@ -175,6 +176,9 @@ async function save() {
     $('progress').hidden = true;
     if (error.name === 'AbortError') {
       say('保存をキャンセルしました。');
+      actions('start', ...(isRecord ? ['show'] : []));
+    } else if (isStorageFull(error)) {
+      say('保存先のドライブの空き容量が足りません。空きを増やしてから、もう一度保存を開始してください。', true);
       actions('start', ...(isRecord ? ['show'] : []));
     } else if (pendingOrigins?.length) {
       say(error.message);

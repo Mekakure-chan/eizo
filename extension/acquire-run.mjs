@@ -1,4 +1,5 @@
 import { isSourceReadError } from './hls.mjs';
+import { isStorageFull } from './storage-space.mjs';
 import { acquireMedia, finishMergeFailure } from './queue-transfer.mjs';
 import { dropFiles, runLock } from './queue-files.mjs';
 import { readGapPreference } from './queue.mjs';
@@ -42,8 +43,8 @@ export async function acquireRun(page, controller, stop, write, {expectedPhase, 
       await dropFiles(run).catch(() => {});
       const permission = error.permission || (error.origins?.length ? { origins: error.origins } : null);
       const outcome = permission ? 'permission' : error.name === 'AbortError' ? 'canceled' : 'failed';
-      const text = outcome === 'canceled' ? '取得を中止しました。' : error.name === 'QuotaExceededError'
-        ? '一時保存領域が足りません。ディスクの空きを確認してから再取得してください。' : error.message;
+      const text = outcome === 'canceled' ? '取得を中止しました。' : isStorageFull(error)
+        ? 'Chromeの一時保存領域が足りず、取得を中止しました。空きを確保してから再取得してください。' : error.message;
       const lostOriginal = snapshot.readerMode === 'detached' && isSourceReadError(error);
       await write({ phase:outcome, text, progress: null, permission, sourceProblem: isSourceReadError(error),
         ...(outcome === 'failed' && error.canSkip ? {canSkip:true, skipSegment:error.skipSegment ?? null} : {}),

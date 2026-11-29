@@ -1,9 +1,15 @@
+import { saveSpaceWarning } from './storage-space.mjs';
+
 export class Mp4MergeError extends Error {
   name = 'Mp4MergeError';
 }
 
 // A failed attempt from an older extension can still be visible in a newly opened queue.
-export function mp4StatusText({phase,text}) {
+export function mp4StatusText({phase,text,spaceBlocked}) {
+  if (phase === 'ready' && !spaceBlocked) {
+    const warning = saveSpaceWarning(text);
+    if (warning) return warning;
+  }
   if (!['failed','interrupted','ready'].includes(phase) ||
       !/The requested module '\.\/mp4\.mjs' does not provide an export named '(?:Mp4MergeError|classifyMergeError)'/.test(text)) return text;
   const action = phase === 'ready' ? 'もう一度保存してください。' : '「再取得」を押してください。';

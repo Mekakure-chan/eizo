@@ -3,7 +3,8 @@ import { seedFolderSetting } from './folder-presets.mjs';
 import { checkChangedPlayback } from './mp4-playback.mjs';
 import { changedArchives } from '../ts-changes.mjs';
 
-export const tsCases = ['tsstop','tsmanual','tsaskyes','tsaskno','tsauto','tsnative','tshealthy',...Object.keys(changedArchives)];
+const spaceCases = ['spacefolder','spacetemporary'];
+export const tsCases = ['tsstop','tsmanual','tsaskyes','tsaskno','tsauto','tsnative','tshealthy',...spaceCases,...Object.keys(changedArchives)];
 const segmentReads = new Map();
 export const tsSegmentReads = mode => segmentReads.get(mode) || 0;
 
@@ -11,7 +12,7 @@ export function serveTsFixture(res, pathname, video) {
   const leaf = pathname.split('/').at(-1);
   const mode = pathname.split('/').at(-2), archive = changedArchives[mode];
   if (leaf === 'playlist.m3u8') {
-    const extra = pathname.includes('/tshealthy/') ? '' : '#EXTINF:1,\nempty.ts\n';
+    const extra = mode === 'tshealthy' || spaceCases.includes(mode) ? '' : '#EXTINF:1,\nempty.ts\n';
     const segments = archive ? archive.map((part,i) => '#EXTINF:'+part.duration+',\n'+i+'.ts\n').join('') : '#EXTINF:1.5,\nfirst.ts\n'+extra;
     res.writeHead(200,{'Content-Type':'application/vnd.apple.mpegurl'}).end(
       '#EXTM3U\n#EXT-X-TARGETDURATION:2\n'+segments+'#EXT-X-ENDLIST\n');
@@ -28,15 +29,17 @@ export async function testTsFallback({mode,context,base,top,worker,until,startFr
   const index = await context.newPage(), src = await context.newPage();
   const media = top+'/ts-fallback/'+mode+'/playlist.m3u8';
   const native = mode === 'tsnative', manual = mode === 'tsmanual' || native;
-  const changed = !!changedArchives[mode], healthy = mode === 'tshealthy' || changed, folder = 'TS-'+mode;
-  const policy = ['tsauto','tsnative','tshealthy'].includes(mode) ? 'auto' : mode.startsWith('tsask') ? 'ask' : 'stop';
+  const space = spaceCases.includes(mode), temporary = mode === 'spacetemporary';
+  const changed = !!changedArchives[mode], healthy = mode === 'tshealthy' || changed || space, folder = 'TS-'+mode;
+  const policy = space || ['tsauto','tsnative','tshealthy'].includes(mode) ? 'auto' : mode.startsWith('tsask') ? 'ask' : 'stop';
   const downloaded = await downloadCount();
   const packet = Buffer.alloc(188,0xff); packet.set([0x47,0x1f,0xff,0x10]);
   const expected = Buffer.concat([bytes,packet]);
   let queue;
   try {
-    if (!manual) await worker.evaluate(seedFolderSetting,{name:folder});
+    if (!manual && !temporary) await worker.evaluate(seedFolderSetting,{name:folder});
     await index.goto(base+'/manager.html');
+    if (space) await index.evaluate(name => localStorage.setItem('fixture-no-space',name),temporary ? 'export' : '.mp4');
     if (policy !== 'stop') {
       await index.locator('#ts-fallback').selectOption(policy);
       await index.reload();
@@ -69,7 +72,37 @@ export async function testTsFallback({mode,context,base,top,worker,until,startFr
       await startFromToolbar(src,tabId);
     }
     const row = index.locator('#list li').filter({hasText:mode});
-    if (policy === 'stop' && !healthy) {
+    if (space) {
+      if (temporary) {
+        await row.getByRole('button',{name:'保存',exact:true}).waitFor();
+        await clickPanel(src,tabId,'保存');
+      }
+      const warning = row.locator('[data-state="ready"][data-space]');
+      await warning.waitFor();
+      assert.equal(await warning.innerText(),'空き容量不足で保存できません');
+      const reason = temporary ? 'Chromeの一時保存領域' : '保存先「'+folder+'」';
+      assert.ok((await row.innerText()).includes(reason));
+      await until(async () => (await panelView(tabId))?.buttons.includes('保存を再試行'),'source panel retry');
+      const panel = await panelView(tabId);
+      assert.equal(panel.label,await warning.innerText());
+      assert.ok(panel.hint.includes(reason) && panel.hint.includes('取得済みの動画は残っています'));
+      assert.doesNotMatch(panel.hint,/quota|FILE_NO_SPACE/i);
+      // A failed destination write must keep the complete input. Retry on a good drive.
+      const retry = row.getByRole('button',{name:'保存を再試行',exact:true});
+      await retry.waitFor();
+      if (temporary) {
+        await worker.evaluate(seedFolderSetting,{name:folder});
+        await retry.click();
+      } else {
+        const opened = nextQueue();
+        await clickPanel(src,tabId,'キューを開く');
+        queue = await opened;
+        await queue.locator('#phase[data-space]').waitFor();
+        assert.equal(await queue.locator('#phase').innerText(),panel.label);
+        assert.ok((await queue.locator('#status').innerText()).includes(reason));
+        await clickPanel(src,tabId,'保存を再試行');
+      }
+    } else if (policy === 'stop' && !healthy) {
       await row.getByText(/映像も音声も読み取れませんでした|このTSの映像・音声/).first().waitFor();
       assert.match(await row.innerText(),/保存に失敗しました/);
       assert.match(await row.innerText(),/2\/2 区間目から映像も音声も読み取れませんでした/);
@@ -98,6 +131,7 @@ export async function testTsFallback({mode,context,base,top,worker,until,startFr
       }
       await badge.waitFor();
       assert.equal(await badge.innerText(),healthy ? '保存済み' : '保存済み（TS）');
+      if (space) assert.equal(tsSegmentReads(mode),1,'disk-space retry must reuse the downloaded segment');
     }
     if (manual) assert.equal(await queue.evaluate(() => !!window.unexpectedPicker),false);
     assert.equal(await downloadCount(),downloaded+(native ? 1 : 0));
@@ -127,6 +161,7 @@ export async function testTsFallback({mode,context,base,top,worker,until,startFr
     console.log(mode,healthy ? 'verified saved MP4 and cleanup' : 'verified TS conversion failure, disposition and cleanup');
   } finally {
     if (native) await useChromeFilename(false);
+    if (space && !index.isClosed()) await index.evaluate(() => localStorage.removeItem('fixture-no-space'));
     await worker.evaluate(() => chrome.storage.local.remove('hls-ts-fallback:normal'));
     if (queue && !queue.isClosed()) await queue.close();
     if (!src.isClosed()) await src.close();

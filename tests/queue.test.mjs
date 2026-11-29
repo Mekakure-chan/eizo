@@ -1,8 +1,31 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { detachedState, handleQueueRequest, keepsPlace, pageId, readEntry, recoverManagerState, tsFallbackKey, tsFallbackMode, writeRunState, writeState } from '../extension/queue.mjs';
+import { detachedState, handleQueueRequest, keepsPlace, pageId, phaseLabel, readEntry, recoverManagerState, tsFallbackKey, tsFallbackMode, writeRunState, writeState } from '../extension/queue.mjs';
 import { Mp4MergeError, mp4StatusText } from '../extension/mp4-merge-error.mjs';
 import { tsConversionFailure } from '../extension/queue-transfer.mjs';
+import { hasSaveSpaceWarning, saveSpaceWarning } from '../extension/storage-space.mjs';
+
+test('an earlier quota error in a waiting queue shows a Japanese storage warning and keeps its save action', () => {
+  const state = {phase:'ready',text:'保存できませんでした。The operation failed because it would cause the application to exceed its storage quota.'};
+  assert.equal(phaseLabel(state),'空き容量不足で保存できません');
+  assert.match(mp4StatusText(state),/保存先.*Chromeの一時保存領域/);
+  assert.doesNotMatch(mp4StatusText(state),/quota|再取得して/);
+  assert.equal(keepsPlace(state.phase),true);
+  assert.equal(phaseLabel({...state,text:'取得できました。'}),'保存待ち');
+});
+
+test('space warnings identify only the failed storage step and do not classify other errors or phases', () => {
+  const full = new DOMException('full','QuotaExceededError');
+  assert.match(saveSpaceWarning(full,'destination','動画'),/保存先「動画」の空き容量/);
+  assert.match(saveSpaceWarning(full,'temporary'),/Chromeの一時保存領域.*直接保存/);
+  assert.match(saveSpaceWarning(new Error('Chromeで保存を完了できませんでした。FILE_NO_SPACE'),'destination'),/保存先のドライブ/);
+  for (const other of [new Error('Chromeで保存を完了できませんでした。FILE_ACCESS_DENIED'),new DOMException('cancel','AbortError')]) {
+    assert.equal(saveSpaceWarning(other,'destination'),'');
+  }
+  for (const phase of ['fetching','saving','saved','failed']) assert.equal(hasSaveSpaceWarning({phase,spaceBlocked:true}),false);
+  const fresh = {phase:'ready',spaceBlocked:true,text:'取得できました。'};
+  assert.equal(phaseLabel({...fresh,tsFallback:'auto'}),'空き容量不足で保存できません');
+});
 
 test('only a media error during TS conversion can start fallback', () => {
   const ts = {raw:true}, why = '区間の再生時刻を読み取れませんでした。', media = new Mp4MergeError(why);

@@ -27,9 +27,10 @@
       section[data-phase="ready"] { --accent: #784000; --surface: #fff1ad; }
       section[data-phase="saving"] { --accent: #68399a; --surface: #f4edff; }
       section:is([data-phase="saveQueued"], [data-phase="permission"], [data-phase="updateRetry"]) { --accent: #74500e; --surface: #fff4d6; }
-      section:is([data-phase="failed"], [data-phase="interrupted"], [data-phase="mergeFailed"]) { --accent: #a52d3c; --surface: #fff0f0; }
+      section:is([data-phase="failed"], [data-phase="interrupted"], [data-phase="mergeFailed"], [data-space]) { --accent: #a52d3c; --surface: #fff0f0; }
       strong { display: flex; align-items: center; gap: 9px; font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; }
-      section[data-phase="ready"] strong::before { content: ""; flex: none; width: 13px; height: 7px;
+      section[data-space] strong::before { content: "!"; color: var(--accent); font-weight: 800; }
+      section[data-phase="ready"]:not([data-space]) strong::before { content: ""; flex: none; width: 13px; height: 7px;
         border: solid var(--accent); border-width: 0 0 3px 3px; transform: translateY(-2px) rotate(-45deg); }
       progress { accent-color: var(--accent); width: 100%; height: 8px; display: block; margin-top: 7px; }
       p { margin: 6px 0 0; }
@@ -140,11 +141,12 @@
         if (!host.isConnected) document.documentElement.append(host);
         const needsPermission = view.phase === 'ready' && view.folderPermission;
         box.dataset.phase = needsPermission || view.saveStage === 'choosing' ? 'permission' : view.phase;
+        box.toggleAttribute('data-space',!!view.spaceBlocked);
         hint.textContent = view.hint;
         bar.hidden = !['fetching','saving'].includes(view.phase) || view.saveStage === 'choosing';
         if (Number.isFinite(view.progress)) bar.value = view.progress; else bar.removeAttribute('value');
         save.hidden = view.phase !== 'ready' || view.folderPermission;
-        save.textContent = view.tsFallback ? 'TSで保存' : '保存';
+        save.textContent = view.tsFallback ? 'TSで保存' : view.spaceBlocked ? '保存を再試行' : '保存';
         askingForTs = view.phase === 'ready' && view.tsFallback === 'ask';
         declineTs.hidden = !askingForTs;
         retry.hidden = !['failed','interrupted'].includes(view.phase);
