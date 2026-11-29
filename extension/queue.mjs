@@ -234,7 +234,11 @@ async function recoverBackground(page, state, engine, notify) {
   if (!(page?.runner === 'engine' || state?.backgroundSave) || !engine?.recover) return;
   const next = await engine.recover(page, state);
   if (!next) return;
-  await chrome.storage.session.set({[statusPrefix + page.id]: next});
+  const update = {[statusPrefix + page.id]:next};
+  // Settle the browser download ID and the queue state in the same storage write.
+  if (state.phase === 'saving') update['export-download:' + page.run] = null;
+  await chrome.storage.session.set(update);
+  await engine.afterRecovery?.(page,state,next);
   if (notify) engine.present(page, next);
   return next;
 }

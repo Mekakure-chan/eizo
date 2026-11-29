@@ -45,6 +45,45 @@ async function fixture(t, handler) {
 const allow = async () => {};
 const signal = () => new AbortController().signal;
 
+test('an incomplete HTTP playlist is retried before any archive segment is accepted', async () => {
+  const url = 'https://example.test/archive.m3u8';
+  const first = '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:1\n'+segment('a.ts')+'\n';
+  const full = first+segment('b.ts')+'\n#EXT-X-ENDLIST\n';
+  for (const partial of [
+    {status:206,headers:{'Content-Range':`bytes 0-${first.length-1}/${full.length}`}},
+    {headers:{'Content-Length':String(full.length)}}
+  ]) {
+    let reads = 0;
+    const fetchPlaylist = async () => Object.defineProperty(++reads === 1 ? new Response(first,partial) :
+      new Response(full,{status:206,headers:{'Content-Range':`bytes 0-${full.length-1}/${full.length}`}}),'url',{value:url});
+    const plan = await loadPlan(url,allow,signal(),null,fetchPlaylist);
+    assert.equal(reads,2);
+    assert.deepEqual(plan.parts.map(p => new URL(p.url).pathname),['/a.ts','/b.ts']);
+  }
+});
+
+test('an unverifiable partial playlist fails after bounded retries even when gap skipping is enabled', async () => {
+  const url = 'https://example.test/archive.m3u8';
+  const body = playlist(0,[segment('a.ts')],true);
+  let reads = 0;
+  const partial = async () => {
+    reads++;
+    return Object.defineProperty(new Response(body,{status:206,headers:{'Content-Range':'bytes 2-12/*'}}),'url',{value:url});
+  };
+  await assert.rejects(loadPlan(url,allow,signal(),null,partial,null,true),/プレイリスト.*途中/);
+  assert.equal(reads,3);
+});
+
+test('a decoded playlist is accepted when its encoded length is shorter or hidden by CORS', async () => {
+  const url = 'https://example.test/archive.m3u8';
+  const body = playlist(0,[segment('a.ts'),segment('b.ts')],true);
+  for (const [type,headers] of [['basic',{'Content-Encoding':'gzip'}],['cors',{}]]) {
+    const fetchPlaylist = async () => Object.defineProperties(new Response(body,{headers:{'Content-Length':'24',...headers}}),
+      {url:{value:url},type:{value:type}});
+    assert.equal((await loadPlan(url,allow,signal(),null,fetchPlaylist)).parts.length,2);
+  }
+});
+
 test('acquisition detects mixed AAC in split network packets and keeps unchanged TS on the copy path',async () => {
   for (const mode of ['tschange','tsrate']) {
     const archive = changedArchives[mode];
@@ -230,6 +269,21 @@ test('an archive retries an incomplete TS packet without duplicating the earlier
   assert.equal(attempts, 2);
   assert.equal(result, 752);
   assert.deepEqual(writer.data, Buffer.concat([packet(20), packet(21)]));
+});
+
+test('HLS accepts a complete 206 segment and retries a shorter range even when the prefix contains whole TS packets', async t => {
+  const first = packet(1), second = packet(2), last = packet(3);
+  let attempts = 0;
+  const url = await fixture(t,(uri,res) => {
+    if (uri.pathname === '/stream.m3u8') return res.end(playlist(0,[segment('a.ts'),segment('b.ts')],true));
+    const full = uri.pathname === '/a.ts' ? first : Buffer.concat([second,last]);
+    const body = uri.pathname === '/b.ts' && ++attempts === 1 ? second : full;
+    res.writeHead(206,{'Content-Range':`bytes 0-${body.length-1}/${full.length}`}).end(body);
+  });
+  const writer = file();
+  await writePlan(await loadPlan(url,allow),writer,signal(),()=>{},allow);
+  assert.equal(attempts,2);
+  assert.deepEqual(writer.data,Buffer.concat([first,second,last]));
 });
 
 test('a clean HTTP response ending in a partial MP4 box or before its media payload is retried without duplicating bytes', async t => {

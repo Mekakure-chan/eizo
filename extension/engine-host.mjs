@@ -1,6 +1,6 @@
 import './serve-read.js';
 import { mp4StatusText } from './mp4-merge-error.mjs';
-import { hasSaveSpaceWarning } from './storage-space.mjs';
+import { hasSaveSpaceWarning, saveSpaceWarning } from './storage-space.mjs';
 import { hostPattern, httpUrl } from './media.mjs';
 import { openSourceChoices, requireOrigins } from './jobs.mjs';
 import { dropFiles, runLock } from './queue-files.mjs';
@@ -15,6 +15,7 @@ const engineUrl = chrome.runtime.getURL('engine.html');
 const extensionOrigin = new URL(engineUrl).origin;
 const frameStatus = new Map(), readers = new Map();
 const panelUpdates = new Map();
+const exportDownloadKey = run => 'export-download:' + run;
 const lifecycle = work => navigator.locks.request('embedded-video-offscreen-lifecycle', work);
 async function activeDocument() {
   if (chrome.runtime.getContexts) return (await chrome.runtime.getContexts({
@@ -157,31 +158,38 @@ async function recover(page, state) {
   if (!stopped) return;
   if (state.phase === 'saveQueued') return {...state,phase:'ready',backgroundSave:false,saveStage:null,
     text:'保存の順番待ちが中断しました。「保存」で再開できます。',progress:null};
-  frameStatus.delete(page.run); readers.delete(page.run);
-  await chrome.scripting.unregisterContentScripts({ids:[scriptId(page.run)]}).catch(() => {});
-  const clearSpool = () => navigator.locks.request(runLock(page.run), {ifAvailable:true}, lock => lock && dropFiles(page.run));
   if (state.phase === 'saving') {
-    const key = 'export-download:' + page.run;
+    const key = exportDownloadKey(page.run);
     const download = (await chrome.storage.session.get(key))[key];
+    let warning = '', canceled = false;
     if (Number.isInteger(download)) {
       const [item] = await chrome.downloads.search({id:download});
       if (item?.state === 'in_progress') return;
-      await chrome.storage.session.remove(key);
       if (item?.state === 'complete') {
-        await clearSpool().catch(() => {});
         return {run:page.run,phase:'saved',text:'動画を保存しました。',progress:null,...(state.tsFallback ? {tsFallback:state.tsFallback} : {}),
           ...(state.output?.omittedRanges ? {output:state.output} : {})};
       }
+      warning = saveSpaceWarning(item?.error,'destination');
+      canceled = item?.error === 'USER_CANCELED';
     }
-    const text = state.saveStage === 'committing' ? '保存の確定中に処理が中断しました。保存先に同名のファイルがあるか確認してから再保存してください。'
-      : '保存が中断しました。もう一度保存できます。';
-    return {...state,phase:'ready',backgroundSave:false,saveStage:null,text,progress:null};
+    const text = warning || (canceled ? '保存をキャンセルしました。取得済みの動画は保存待ちです。'
+      : state.saveStage === 'committing' ? '保存の確定中に処理が中断しました。保存先に同名のファイルがあるか確認してから再保存してください。'
+      : '保存が中断しました。もう一度保存できます。');
+    return {...state,phase:'ready',backgroundSave:false,saveStage:null,spaceBlocked:!!warning,text,progress:null,progressDetail:null};
   }
-  await clearSpool().catch(() => {});
   return {run:page.run,phase:'interrupted',text:'バックグラウンドの取得が中断しました。再取得できます。',progress:null};
 }
 
-export const inlineEngine = {start:page => command(page,'start'), present, recover};
+async function afterRecovery(page, previous, next) {
+  frameStatus.delete(page.run); readers.delete(page.run);
+  await chrome.scripting.unregisterContentScripts({ids:[scriptId(page.run)]}).catch(() => {});
+  if (previous.phase === 'saving') await chrome.storage.session.remove(exportDownloadKey(page.run)).catch(() => {});
+  if (['saved','interrupted'].includes(next.phase)) {
+    await navigator.locks.request(runLock(page.run), {ifAvailable:true}, lock => lock && dropFiles(page.run)).catch(() => {});
+  }
+}
+
+export const inlineEngine = {start:page => command(page,'start'), present, recover, afterRecovery};
 
 async function entry(msg) {
   const data = await readEntry(msg.id);
@@ -373,17 +381,17 @@ async function fromEngine(msg) {
       if (!item) return null;
       download = item.id;
     } else download = await chrome.downloads.download({url:msg.blob, filename:msg.filename, conflictAction:'uniquify', saveAs:true});
-    await chrome.storage.session.set({['export-download:' + page.run]:download});
+    await chrome.storage.session.set({[exportDownloadKey(page.run)]:download});
     return download;
   } else if (msg.op === 'download-state' || msg.op === 'download-cancel') {
-    const key = 'export-download:' + page.run, download = (await chrome.storage.session.get(key))[key];
+    const key = exportDownloadKey(page.run), download = (await chrome.storage.session.get(key))[key];
     if (!Number.isInteger(download) || msg.download !== download) throw new Error('保存状況を確認できません。');
     if (msg.op === 'download-cancel') return chrome.downloads.cancel(download).catch(() => {});
     const [record] = await chrome.downloads.search({id:download});
     return {state:record?.state, error:record?.error};
   } else if (msg.op === 'finished') {
     readers.delete(page.run);
-    await chrome.storage.session.remove('export-download:' + page.run);
+    await chrome.storage.session.remove(exportDownloadKey(page.run));
   }
 }
 
@@ -423,7 +431,7 @@ async function action(msg, sender) {
   if (['stop','cancel'].includes(msg.action) && ['fetching','saveQueued','saving'].includes(state.phase)) {
     if (await command(page, msg.action, false, true)) return true;
     if (msg.action === 'cancel' && state.phase === 'saving') {
-      const key = 'export-download:' + page.run, download = (await chrome.storage.session.get(key))[key];
+      const key = exportDownloadKey(page.run), download = (await chrome.storage.session.get(key))[key];
       if (Number.isInteger(download)) await chrome.downloads.cancel(download).catch(() => {});
     }
     return recoverBackgroundRun(page.id, page.run, page.incognito, inlineEngine);

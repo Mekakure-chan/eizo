@@ -15,7 +15,7 @@ import { gapPreferenceKey } from '../../extension/queue.mjs';
 import { holdTestExports, testSaveLimit } from './save-limit.mjs';
 import { loseFinishedReply, lostReplyCases, serveDirectBody, testDirectBodies, testFinishedReply, testPickerCancel } from './save-boundaries.mjs';
 import { seedFolderSetting, testFolderPresets, testLostFolderReply } from './folder-presets.mjs';
-import { testCleanupRetry, testQueuedRecovery, testRunningProbe, testSlowPanel, testStartDelivery } from './save-recovery.mjs';
+import { testBrowserCompletionRecovery, testCleanupRetry, testQueuedRecovery, testRunningProbe, testSlowPanel, testStartDelivery } from './save-recovery.mjs';
 import { testDirectInline, testDirectPermission, testListCapture, testListFiles, testListFilters, testListLive, testListOwner, testProgressUpdates } from './list-actions.mjs';
 import { createServer } from 'node:http';
 import { gzipSync } from 'node:zlib';
@@ -485,12 +485,16 @@ try {
   });
   const downloadCount = () => worker.evaluate(async () => (await chrome.downloads.search({})).length);
   const cases = process.env.HLS_TEST_CASES?.split(',') || ['playback','moduleupdate','updateretry','retryengine','retrychoice','retrysavehandoff','retryadmission','retrycancelsave','listprogress','listfilters','directinline','directpermission','slowpanel','cleanupretry','queuerecovery','fragmentcheck','segment403','gapauto637','missingtrack','shortsound',...qualityModes,...damagedModes,'listlive','listfiles','listowner','listnative','listcapture','savelimit','wildcard','exact','private','framed','framedlegacy','parallel','latefolder','repeatname','nativefilename','observedfilename','cancelpicker','singlelive','partialicon','framedoff','topplayer','livestopinline','off','denied','frameddenied','ownerclosed','manual','live','publicframed', ...midTransfer,'preset','fileintegrity','nativefirst','folderpresets',
-    'detectroute','queueleave','queueclose','queuereload','readyroute','folderreply',...lostReplyCases,'pickerabort','directbody','emptysource',...tsCases,...tsRecoveryCases,'audioratechecks','probebegin','probefetch','probequeue','probecommit','probeorphan','startunsent','startack','startunavailable','panelconnection','panelreload'];
+    'detectroute','queueleave','queueclose','queuereload','readyroute','folderreply',...lostReplyCases,'pickerabort','directbody','emptysource',...tsCases,...tsRecoveryCases,'audioratechecks','probebegin','probefetch','probequeue','probecommit','probeorphan','browsercompletion','startunsent','startack','startunavailable','panelconnection','panelreload'];
   for (const mode of cases) {
     if (mode === 'playback') { await testSavedPlayback(context,base); continue; }
     if (mode === 'audioratechecks') { await testAudioRate(context,base); continue; }
     if (mode === 'moduleupdate') { await testModuleUpdate({context,base,cdn,project,extension}); continue; }
     await worker.evaluate(seedFolderSetting);
+    if (mode === 'browsercompletion') {
+      await testBrowserCompletionRecovery({context,base,top,worker,startFromToolbar,until,lastNative,downloadCount,bytes:Buffer.concat([source.video.init,source.video.media])});
+      continue;
+    }
     if (mode === 'emptysource') {
       const original = await context.newPage(), chooser = await context.newPage();
       try {
@@ -970,14 +974,18 @@ try {
     }
     if (mode === 'repeatname') {
       ended.add(mode); release();
+      const key = await prefs.evaluate(async url => 'download-state:'+await (await import('./queue.mjs')).pageId(url),original.url());
+      const current = () => prefs.evaluate(async key => (await chrome.storage.session.get(key))[key],key);
       const files = () => prefs.evaluate(async () => {
         const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('名前のテスト保存先'), names = [];
         for await (const file of dir.values()) if ((await file.getFile()).size>0) names.push(file.name);
         return names.sort();
       });
-      await until(async () => (await files()).length === 1 && await original.title() === '保存済み · 保存済み · 制作者の動画','first download saved');
+      await until(async () => (await current())?.phase === 'saved' && await original.title() === '保存済み · 保存済み · 制作者の動画','first download saved');
+      const firstRun = (await current()).run;
+      assert.deepEqual(await files(),['保存済み · 制作者の動画.mp4']);
       await startFromToolbar(original,tabId);
-      await until(async () => (await files()).length === 2,'second download saved');
+      await until(async () => { const state=await current(); return state?.phase === 'saved' && state.run !== firstRun; },'second download saved');
       assert.deepEqual(await files(),['保存済み · 制作者の動画 (2).mp4','保存済み · 制作者の動画.mp4']);
       assert.equal(createdManagers,before); assert.equal(await downloadCount(),downloadsBefore);
       await prefs.getByRole('button',{name:'毎回選ぶ'}).click();

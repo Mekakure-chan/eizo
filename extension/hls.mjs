@@ -1,6 +1,6 @@
 import { incompletePart, mp4BoxReader } from './mp4-boxes.mjs';
 import { httpUrl, timeLabel } from './media.mjs';
-import { canCheckBodyLength } from './http-body.mjs';
+import { wholeBodyLength } from './http-complete.mjs';
 import { TsAudioHint } from './ts-audio-hint.mjs';
 
 function attrs(line) {
@@ -178,13 +178,21 @@ async function readPlaylist(url, checkAccess, signal, followingLive = false, fet
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let text = '', size = 0;
-  for (;;) {
-    const { value, done } = await readChunk(reader, url, signal);
-    if (done) break;
-    size += value.length;
-    if (size > 8 * 1024 * 1024) { await reader.cancel(); throw new Error('プレイリストが大きすぎます。'); }
-    text += decoder.decode(value, { stream: true });
-  }
+  const incomplete = () => Object.assign(new Error('プレイリストの受信が途中で終了し、全区間を確認できませんでした。'), {retryable:true});
+  try {
+    const expected = wholeBodyLength(response,incomplete);
+    for (;;) {
+      const { value, done } = await readChunk(reader, url, signal);
+      if (done) break;
+      size += value.byteLength;
+      if (size > 8 * 1024 * 1024) throw new Error('プレイリストが大きすぎます。');
+      text += decoder.decode(value, { stream: true });
+    }
+    if (expected !== null && size !== expected) throw incomplete();
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally { reader.releaseLock(); }
   return parsePlaylist(text + decoder.decode(), response.url, followingLive, allowGaps);
 }
 
@@ -287,10 +295,15 @@ async function copyPart(part, format, writer, signal, checkAccess, fetchResource
   const reader = response.body.getReader();
   try {
     const survey = audioHint && !audioHint.multiple && format === 'ts' ? new TsAudioHint(audioHint) : null;
+    let expected;
     if (ranged) {
       const range = /^bytes (\d+)-(\d+)\/(?:\d+|\*)$/i.exec(response.headers.get('content-range') || '');
       if (response.status !== 206 || !range || +range[1] !== part.start || +range[2] !== part.end) throw new Error('配信元が指定範囲の動画データを返しませんでした。');
-    } else if (response.status !== 200) throw new Error('配信元から完全な区間を取得できませんでした。');
+      expected = part.end - part.start + 1;
+    } else {
+      if (response.status !== 200 && response.status !== 206) throw new Error('配信元から完全な区間を取得できませんでした。');
+      expected = wholeBodyLength(response,incompletePart);
+    }
     const boxes = format === 'init' || format === 'mp4' ? mp4BoxReader(format) : null;
     const prefix = boxes ? null : new Uint8Array(189);
     let used = 0, total = 0, detected;
@@ -318,10 +331,6 @@ async function copyPart(part, format, writer, signal, checkAccess, fetchResource
       detected = checkHeader(prefix.subarray(0, used), format);
       await writer.write(prefix.subarray(0, used));
     }
-    const length = response.headers.get('content-length');
-    let expected = null;
-    if (ranged) expected = part.end - part.start + 1;
-    else if (length !== null && canCheckBodyLength(response)) expected = Number(length);
     if ((expected !== null && total !== expected) || (detected === 'ts' && total % 188 !== 0)) throw incompletePart();
     const openEndedSize = openEndedAt === undefined ? 0 : total - openEndedAt;
     if (openEndedSize && openEndedSize <= 0xffffffff) {

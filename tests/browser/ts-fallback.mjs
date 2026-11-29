@@ -4,25 +4,33 @@ import { checkChangedPlayback } from './mp4-playback.mjs';
 import { changedArchives } from '../ts-changes.mjs';
 
 const spaceCases = ['spacefolder','spacetemporary'];
-export const tsCases = ['tsstop','tsmanual','tsaskyes','tsaskno','tsauto','tsnative','tshealthy',...spaceCases,...Object.keys(changedArchives)];
+export const tsCases = ['tsstop','tsmanual','tsaskyes','tsaskno','tsauto','tsnative','tshealthy','shortplaylist',...spaceCases,...Object.keys(changedArchives)];
 const segmentReads = new Map();
+let partialPlaylistReads = 0;
 export const tsSegmentReads = mode => segmentReads.get(mode) || 0;
 
 export function serveTsFixture(res, pathname, video) {
   const leaf = pathname.split('/').at(-1);
-  const mode = pathname.split('/').at(-2), archive = changedArchives[mode];
+  const mode = pathname.split('/').at(-2), archive = changedArchives[mode === 'shortplaylist' ? 'tschange' : mode];
   if (leaf === 'playlist.m3u8') {
     const extra = mode === 'tshealthy' || spaceCases.includes(mode) ? '' : '#EXTINF:1,\nempty.ts\n';
     const segments = archive ? archive.map((part,i) => '#EXTINF:'+part.duration+',\n'+i+'.ts\n').join('') : '#EXTINF:1.5,\nfirst.ts\n'+extra;
-    res.writeHead(200,{'Content-Type':'application/vnd.apple.mpegurl'}).end(
-      '#EXTM3U\n#EXT-X-TARGETDURATION:2\n'+segments+'#EXT-X-ENDLIST\n');
+    const playlist = '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:2\n'+segments+'#EXT-X-ENDLIST\n';
+    // The page observes the first response, then the extension receives the same partial manifest.
+    if (mode === 'shortplaylist' && ++partialPlaylistReads <= 2) {
+      const prefix = playlist.slice(0,playlist.indexOf('0.ts\n')+5);
+      res.writeHead(206,{'Content-Type':'application/vnd.apple.mpegurl','Cache-Control':'no-store',
+        'Content-Range':`bytes 0-${prefix.length-1}/${playlist.length}`}).end(prefix);
+    } else res.writeHead(200,{'Content-Type':'application/vnd.apple.mpegurl'}).end(playlist);
     return;
   }
   segmentReads.set(mode,tsSegmentReads(mode)+1);
   const packet = Buffer.alloc(188,0xff);
   packet.set([0x47,0x1f,0xff,0x10]);
   const bytes = archive ? archive[parseInt(leaf,10)].data : leaf === 'first.ts' ? video : packet;
-  res.writeHead(200,{'Content-Type':'video/mp2t','Content-Length':bytes.length}).end(bytes);
+  const headers = {'Content-Type':'video/mp2t','Content-Length':bytes.length};
+  if (mode === 'shortplaylist') headers['Content-Range'] = `bytes 0-${bytes.length-1}/${bytes.length}`;
+  res.writeHead(mode === 'shortplaylist' ? 206 : 200,headers).end(bytes);
 }
 
 export async function testTsFallback({mode,context,base,top,worker,until,startFromToolbar,panelView,clickPanel,nextQueue,bytes,useChromeFilename,lastNative,downloadCount}) {
@@ -30,7 +38,8 @@ export async function testTsFallback({mode,context,base,top,worker,until,startFr
   const media = top+'/ts-fallback/'+mode+'/playlist.m3u8';
   const native = mode === 'tsnative', manual = mode === 'tsmanual' || native;
   const space = spaceCases.includes(mode), temporary = mode === 'spacetemporary';
-  const changed = !!changedArchives[mode], healthy = mode === 'tshealthy' || changed || space, folder = 'TS-'+mode;
+  const archiveCase = mode === 'shortplaylist' ? 'tschange' : mode;
+  const changed = !!changedArchives[archiveCase], healthy = mode === 'tshealthy' || changed || space, folder = 'TS-'+mode;
   const policy = space || ['tsauto','tsnative','tshealthy'].includes(mode) ? 'auto' : mode.startsWith('tsask') ? 'ask' : 'stop';
   const downloaded = await downloadCount();
   const packet = Buffer.alloc(188,0xff); packet.set([0x47,0x1f,0xff,0x10]);
@@ -149,8 +158,8 @@ export async function testTsFallback({mode,context,base,top,worker,until,startFr
       if (healthy) assert.equal(Buffer.from(files[0][1]).subarray(4,8).toString(),'ftyp');
       else if (saved) assert.deepEqual(Buffer.from(files[0][1]),expected);
       if (changed) {
-        assert.equal(tsSegmentReads(mode),changedArchives[mode].length,'one acquisition per segment');
-        await checkChangedPlayback(index,mode,files[0][1]);
+        assert.equal(tsSegmentReads(mode),changedArchives[archiveCase].length,'one acquisition per segment');
+        await checkChangedPlayback(index,archiveCase,files[0][1]);
       }
     }
     const run = await index.evaluate(async media => (await (await import('./queue.mjs')).allEntries(false)).find(e=>e.page.job.url===media).page.run,media);

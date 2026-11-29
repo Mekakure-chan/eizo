@@ -4,7 +4,7 @@ import { capturePair } from './renditions.mjs';
 import { queuePlayer } from './queue-player.mjs';
 import { requireOrigins } from './jobs.mjs';
 import { safeName, timeLabel, writeMediaBlocks } from './media.mjs';
-import { canCheckBodyLength } from './http-body.mjs';
+import { wholeBodyLength } from './http-complete.mjs';
 import { exportTsAsMp4 } from './mp4.mjs';
 import { checkMp4FileDuration } from './mp4-duration.mjs';
 import { Mp4MergeError } from './mp4-merge-compat.mjs';
@@ -65,16 +65,7 @@ async function direct(job, writer, signal, report, authorize) {
     if (/^(?:text|image)\/|^application\/(?:[^/]+\+)?(?:json|xml)$/.test(type || '')) {
       throw new Error('配信元から動画ファイルが返りませんでした。');
     }
-    let expected = Number(response.headers.get('content-length'));
-    if (response.status === 206) {
-      const range = /^bytes 0-(\d+)\/(\d+)$/i.exec(response.headers.get('content-range') || '');
-      const total = range && Number(range[2]);
-      if (!Number.isSafeInteger(total) || total < 1 || Number(range[1]) !== total - 1 || (expected && expected !== total)) {
-        throw new Error('配信元から動画の一部しか返らず、ファイル全体を確認できませんでした。');
-      }
-      expected = total;
-    }
-    const length = canCheckBodyLength(response) && expected;
+    const length = wholeBodyLength(response,() => new Error('配信元から動画の一部しか返らず、ファイル全体を確認できませんでした。'));
     const extension = Object.hasOwn(mimeExtensions,type) ? mimeExtensions[type] : job.extension || 'bin';
     const boxes = extension === 'mp4' ? mp4BoxReader('file') : null;
     const reader = response.body.getReader();
@@ -92,7 +83,7 @@ async function direct(job, writer, signal, report, authorize) {
           length ? undefined : { progressDetail: received });
       }
     } finally { reader.releaseLock(); }
-    if (!bytes || (length && length !== bytes)) throw new Error('動画の受信が途中で終了しました。');
+    if (!bytes || (length !== null && length !== bytes)) throw new Error('動画の受信が途中で終了しました。');
     boxes?.finish();
     return { extension, bytes, duration: job.duration || 0 };
   } catch (error) { await response.body?.cancel().catch(() => {}); throw error; }

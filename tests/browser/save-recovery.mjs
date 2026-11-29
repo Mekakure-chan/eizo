@@ -1,6 +1,68 @@
 import assert from 'node:assert/strict';
 import { openLegacyFile } from './list-actions.mjs';
 
+export async function testBrowserCompletionRecovery({context,base,top,worker,startFromToolbar,until,lastNative,downloadCount,bytes}) {
+  const src = await context.newPage(), list = await context.newPage();
+  try {
+    await src.goto(top+'/file-watch?case=browsercompletion');
+    await list.goto(base+'/manager.html');
+    const {id,tabId} = await list.evaluate(async url => ({
+      id:await (await import('./queue.mjs')).pageId(url),tabId:(await chrome.tabs.query({url}))[0].id
+    }),src.url());
+    await startFromToolbar(src,tabId);
+    const row = list.locator('#list li[data-id="'+id+'"]');
+    await row.locator('.phase[data-state="ready"]').waitFor();
+    const run = await list.evaluate(async id => (await (await import('./queue.mjs')).readEntry(id)).page.run,id);
+    const before = await downloadCount();
+    // Let Chrome really save the file, but close the exporter before it can see completion.
+    await worker.evaluate(({id,run}) => {
+      const search = chrome.downloads.search.bind(chrome.downloads), set = chrome.storage.session.set.bind(chrome.storage.session);
+      const key = 'export-download:'+run;
+      const probe = globalThis.completionProbe = {hold:true,blockWrite:true,failures:0,
+        async completed() { const n = (await chrome.storage.session.get(key))[key]; return Number.isInteger(n) && (await search({id:n}))[0]?.state === 'complete'; },
+        restore() {chrome.downloads.search=search; chrome.storage.session.set=set; delete globalThis.completionProbe;}};
+      chrome.downloads.search = async query => {
+        const items = await search(query);
+        if (probe.hold && items[0]?.state === 'complete' && Number.isInteger(query.id) && query.id === (await chrome.storage.session.get(key))[key]) {
+          return [{...items[0],state:'in_progress'}];
+        }
+        return items;
+      };
+      chrome.storage.session.set = async patch => {
+        if (probe.blockWrite && patch['download-state:'+id]?.phase === 'saved') {
+          probe.failures++; throw Error('Fixture queue state write failed');
+        }
+        return set(patch);
+      };
+    },{id,run});
+    await row.getByRole('button',{name:'保存',exact:true}).click();
+    await until(() => worker.evaluate(() => completionProbe.completed()),'Chrome to complete the actual download');
+    await worker.evaluate(async () => { await chrome.offscreen.closeDocument(); completionProbe.hold=false; });
+    const recover = () => list.evaluate(({id,run}) => chrome.runtime.sendMessage({op:'queue-recover',id,run}),{id,run});
+    await recover();
+    assert.ok(await worker.evaluate(() => completionProbe.failures > 0));
+    assert.ok(await worker.evaluate(() => completionProbe.completed()),'the download ID survives a failed queue update');
+    const original = await list.evaluate(async run => {
+      const handle = await (await import('./queue-files.mjs')).spool(run,'video');
+      return Array.from(new Uint8Array(await (await handle.getFile()).arrayBuffer()));
+    },run);
+    assert.deepEqual(Buffer.from(original),bytes);
+    await worker.evaluate(() => { completionProbe.blockWrite=false; });
+    await recover();
+    await row.locator('.phase[data-state="saved"]').waitFor();
+    assert.equal(await downloadCount(),before+1);
+    assert.deepEqual(await lastNative(),bytes);
+    await until(() => list.evaluate(async run => {
+      try { await (await import('./queue-files.mjs')).spool(run,'video'); return false; }
+      catch (error) { return error.name === 'NotFoundError'; }
+    },run),'completed recovery to release the original');
+    console.log('browsercompletion recovered the real saved file exactly once after a failed queue write');
+  } finally {
+    await worker.evaluate(() => globalThis.completionProbe?.restore());
+    await Promise.all([list.close(),src.close()]);
+  }
+}
+
 function savedFiles(page, folder) {
   return page.evaluate(async folder => {
     const dir=await (await navigator.storage.getDirectory()).getDirectoryHandle(folder), files={};
