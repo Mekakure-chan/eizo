@@ -99,10 +99,11 @@ export async function testSavedPlayback(context, base) {
 }
 
 export async function checkChangedPlayback(page,mode,bytes) {
-  const changesSize = mode !== 'tslateaudio';
-  const points = changesSize ? [.2,2.7,3.2] : [.2,7.8,8.7];
+  const lateSound = mode.startsWith('tslate');
+  const blueFrame = mode === 'tslaterate' ? 2 : lateSound ? -1 : 1;
+  const points = mode === 'tslaterate' ? [.2,7.8,9.2] : lateSound ? [.2,7.8,8.7] : [.2,2.7,3.2];
   await page.bringToFront();
-  const frames = await page.evaluate(async ({bytes,points}) => {
+  const frames = await page.evaluate(async ({bytes,points,expectedDuration}) => {
     const video = document.createElement('video');
     video.muted = true;
     document.body.append(video);
@@ -120,23 +121,38 @@ export async function checkChangedPlayback(page,mode,bytes) {
       const loaded = event('loadeddata');
       video.src = url;
       await loaded;
+      if (Math.abs(video.duration-expectedDuration) > .1) {
+        throw new Error('saved duration '+video.duration+' differs from the programme duration '+expectedDuration);
+      }
+      video.playbackRate = .5;
       const result = [];
       for (const time of points) {
         stage = 'seek '+time;
         const sought = event('seeked');
-        const presented = new Promise(resolve => video.requestVideoFrameCallback(resolve));
-        video.currentTime = time;
+        video.currentTime = Math.max(0,time-.15);
         await sought;
-        await Promise.race([failed,presented]);
-        drawing.drawImage(video,0,0,1,1);
-        result.push([video.videoWidth,video.videoHeight,...drawing.getImageData(0,0,1,1).data]);
+        // The first callback after a seek may describe the frame from before it.
+        // Read both dimensions and pixels as a frame in the target scene is actually presented.
+        const presented = new Promise(resolve => {
+          function observe(_,frame) {
+            stage = 'frame '+frame.mediaTime+' for '+time;
+            if (frame.mediaTime >= time-.001 && frame.mediaTime <= time+.15) {
+              drawing.drawImage(video,0,0,1,1);
+              resolve([frame.width,frame.height,...drawing.getImageData(0,0,1,1).data]);
+            } else video.requestVideoFrameCallback(observe);
+          }
+          video.requestVideoFrameCallback(observe);
+        });
+        await Promise.race([failed,video.play()]);
+        result.push(await Promise.race([failed,presented]));
+        video.pause();
       }
       return result;
     } finally { video.removeAttribute('src'); video.load(); video.remove(); URL.revokeObjectURL(url); }
-  },{bytes,points});
-  assert.deepEqual(frames.map(f=>f.slice(0,2)),changesSize ? [[32,32],[64,48],[32,32]] : [[32,32],[32,32],[32,32]]);
+  },{bytes,points,expectedDuration:mode === 'tslaterate' ? 9.5 : lateSound ? 9 : 3.5});
+  assert.deepEqual(frames.map(f=>f.slice(0,2)),points.map((_,i)=>i===blueFrame ? [64,48] : [32,32]));
   frames.forEach(([, ,r,g,b,a],i) => {
-    const blue = changesSize && i === 1;
+    const blue = i === blueFrame;
     assert.ok((blue ? r < 12 && g < 12 && b > 240 : r > 40 && g > 80 && b > 195) && a === 255,'decoded pixels at '+points[i]+': '+frames[i]);
   });
   console.log(mode,'decoded saved MP4 frames',JSON.stringify(frames));

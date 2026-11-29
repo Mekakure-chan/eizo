@@ -28,5 +28,6 @@ const first = both.subarray(0,2632);
 export const changedArchives = {
   tschange: [first,first,first,first,first,blue,first].map((bytes,i) => ({duration:.5, data:shiftTimestamps(bytes,i*45000)})),
   tsrate: [first,first,first,first,first,stereo,first].map((bytes,i) => ({duration:.5, data:shiftTimestamps(bytes,i*45000)})),
-  tslateaudio: [...Array(5).fill(silent),both].map((bytes,i) => ({duration:1.5, data:shiftTimestamps(bytes,i*135000)}))
+  tslateaudio: [...Array(5).fill(silent),both].map((bytes,i) => ({duration:1.5, data:shiftTimestamps(bytes,i*135000)})),
+  tslaterate: [...Array(5).fill(silent),both,stereo].map((bytes,i) => ({duration:i===6?.5:1.5, data:shiftTimestamps(bytes,i*135000)}))
 };

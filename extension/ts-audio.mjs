@@ -1,4 +1,5 @@
 import { Mp4MergeError } from './mp4-merge-error.mjs';
+import { trackFragments } from './mp4-fragments.mjs';
 
 const rate = 48000, channels = 2, framesPerPacket = 1024;
 const outputFormat = {codec:'mp4a.40.2',sampleRate:rate,numberOfChannels:channels,bitrate:192000,aac:{format:'aac'}};
@@ -21,21 +22,6 @@ function adts(frames, profile, index, channelCount) {
     at += size;
   }
   return bytes.buffer;
-}
-
-function videoFragments(bytes,id,find) {
-  const result = [], sizes = view(bytes);
-  let at = 0;
-  for (const moof of find(bytes,['moof'])) {
-    const media = moof.byteOffset - bytes.byteOffset + moof.length;
-    if (media+8 > bytes.length || sizes.getUint32(media+4) !== 0x6d646174) throw new Mp4MergeError('映像・音声の区間境界を確認できません。');
-    const end = media+sizes.getUint32(media);
-    if (end <= media+8 || end > bytes.length) throw new Mp4MergeError('映像・音声の区間の長さが不正です。');
-    if (view(find(moof,['traf','tfhd'])[0]).getUint32(4) !== id) result.push(bytes.subarray(at,end));
-    at = end;
-  }
-  if (at !== bytes.length) throw new Mp4MergeError('映像・音声の区間境界を確認できません。');
-  return result;
 }
 
 export class NormalizedAac {
@@ -184,7 +170,7 @@ export class NormalizedAac {
     if (table.length !== this.table.length) throw new Mp4MergeError(part+'の音声設定をMP4に記録できません。');
     table.set(this.table);
     view(probe.findBox(trak,['mdia','mdhd'])[0]).setUint32(12,rate);
-    const video = videoFragments(event.data,id,probe.findBox);
+    const video = trackFragments(event.data,probe.findBox).filter(fragment => fragment.id !== id).map(fragment => fragment.bytes);
     const packets = [], until = Math.round(clock.audioEnd*rate/90000);
     for (;;) {
       this.check();

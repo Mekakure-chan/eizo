@@ -39,6 +39,16 @@ test('HTML video sources retain signed URLs and deduplicate across reports', () 
   assert.deepEqual([videos[0].url, videos[0].label, videos[0].extension, videos[0].width, dash], [url, 'テスト', 'webm', 1280, true]);
 });
 
+test('duplicate metadata and player reports keep the duration and resolution of the loaded video', () => {
+  const url = 'https://example.test/clip.webm';
+  const reports = [{url,source:'meta'},{url,source:'video',duration:60,width:1280,height:720}];
+  for (const items of [reports,[...reports].reverse()]) {
+    const {videos} = videosFrom(items,'clip');
+    assert.equal(videos.length,1);
+    assert.deepEqual([videos[0].duration,videos[0].width,videos[0].height],[60,1280,720]);
+  }
+});
+
 test('download filenames are valid on Windows and retain Japanese', () => {
   assert.equal(safeName('..CON.mp4', 'mp4'), '_CON.mp4');
   assert.equal(safeName('動画/第一話?.m3u8', 'ts'), '動画_第一話_.ts');

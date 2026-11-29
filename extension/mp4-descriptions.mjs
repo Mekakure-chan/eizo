@@ -7,14 +7,32 @@ function equal(a,b) {
   return true;
 }
 
+const editSize = 64;
+function delayEdit(base, trackScale, movieScale) {
+  const bytes = new Uint8Array(editSize), data = view(bytes);
+  data.setUint32(0,bytes.length);
+  data.setUint32(4,0x65647473); // edts
+  data.setUint32(8,bytes.length-8);
+  data.setUint32(12,0x656c7374); // elst
+  bytes[16] = 1; // 64-bit durations, including programmes longer than 13 hours at 90 kHz.
+  data.setUint32(20,2);
+  const scale = BigInt(trackScale);
+  data.setBigUint64(24,(base*BigInt(movieScale)+scale/2n)/scale);
+  data.setBigInt64(32,-1n); // Empty edit until the first sample is due.
+  data.setUint32(40,0x10000);
+  data.setUint32(60,0x10000); // Open-ended edit from media time zero, at the original rate.
+  return bytes;
+}
+
 // mux.js emits one stsd entry per track per HLS segment. A saved movie has one
 // moov for the entire programme, and each fragment selects an entry from it.
 export class TsDescriptions {
-  constructor(probe, seekable, segments) {
+  constructor(probe, seekable, segments, delays = new Map()) {
     this.probe = probe;
     this.seekable = seekable;
     this.reserve = segments === 1 ? 0 : Math.min(65536,2048 + 256 * segments);
     this.outputs = new Map();
+    this.delays = delays;
   }
 
   read(init, part) {
@@ -43,7 +61,7 @@ export class TsDescriptions {
         const tkhd = this.probe.findBox(init,['moov','trak','tkhd'])[i];
         output = {id,timescale:track.timescale,header:tkhd,entries:[],entryBytes:0};
         this.outputs.set(track.type,output);
-        if (this.template) this.changed = true;
+        if (this.template) { this.changed = true; this.delays.set(id,null); }
       }
       if (track.type === 'audio' && track.timescale !== output.timescale) {
         throw new Mp4MergeError(part + 'で音声のサンプリング周波数が ' + output.timescale + ' Hz から ' +
@@ -72,7 +90,7 @@ export class TsDescriptions {
     }
     if (this.changed) {
       const extra = tracks.reduce((size,track,i) => size + this.outputs.get(track.type).entryBytes - (tables[i].length-8),0);
-      if (init.length + extra > this.capacity-8) throw new Mp4MergeError(part + 'でMP4に記録できる形式情報の容量を超えました。');
+      if (init.length + extra + this.delays.size*editSize > this.capacity-8) throw new Mp4MergeError(part + 'でMP4に記録できる形式情報の容量を超えました。');
     }
     this.previous = init;
     return this.tracks;
@@ -83,7 +101,8 @@ export class TsDescriptions {
     if (!this.changed) return init;
     const {findBox,tracks} = this.probe;
     const [movie] = findBox(init,['moov']), defaults = findBox(movie,['mvex','trex']);
-    const descriptions = tracks(init), replacements = [], sizeDelta = new Map();
+    const movieScale = view(findBox(movie,['mvhd'])[0]).getUint32(12);
+    const descriptions = tracks(init), replacements = [], sizeDelta = new Map(), trackDefaults = [];
     for (const [i,trak] of findBox(movie,['trak']).entries()) {
       const track = descriptions[i], output = this.outputs.get(track.type);
       const [tkhd] = findBox(trak,['tkhd']);
@@ -91,6 +110,16 @@ export class TsDescriptions {
       // The bundled generator emits version-zero tkhd and exactly one trex per track.
       tkhd.set(output.header);
       view(tkhd).setUint32(12,output.id);
+      trackDefaults.push({trex,id:output.id});
+      const delay = this.delays.get(output.id);
+      if (delay > 0n) {
+        const edit = delayEdit(delay,output.timescale,movieScale);
+        replacements.push({start:tkhd.byteOffset+tkhd.length,length:0,entries:[edit]});
+        for (const parent of [movie,trak]) {
+          const at = parent.byteOffset-8;
+          sizeDelta.set(at,(sizeDelta.get(at) || 0)+edit.length);
+        }
+      }
       let box = trak;
       const ancestors = [movie,trak];
       for (const name of ['mdia','minf','stbl','stsd']) {
@@ -103,14 +132,14 @@ export class TsDescriptions {
         sizeDelta.set(at,(sizeDelta.get(at) || 0) + delta);
       }
       view(box).setUint32(4,output.entries.length);
-      replacements.push({trex,id:output.id,start:box.byteOffset+8,length,entries:output.entries});
+      replacements.push({start:box.byteOffset+8,length,entries:output.entries});
     }
     // Inspect all the original box boundaries before moving any bytes or changing box sizes.
     const data = view(init);
     for (const [at,delta] of sizeDelta) data.setUint32(at,data.getUint32(at)+delta);
     const result = new Uint8Array(init.length + sizeDelta.get(movie.byteOffset-8));
     let from = 0, to = 0;
-    for (const {trex,id} of replacements) view(trex).setUint32(4,id);
+    for (const {trex,id} of trackDefaults) view(trex).setUint32(4,id);
     for (const {start,length,entries} of replacements) {
       result.set(init.subarray(from,start),to);
       to += start-from;

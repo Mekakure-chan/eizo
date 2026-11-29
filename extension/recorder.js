@@ -5,7 +5,7 @@
   const busy = new WeakSet();
   chrome.runtime.onConnect.addListener(port => {
     if (port.name !== 'embedded-video-record' || port.sender?.id !== chrome.runtime.id) return;
-    let video, stream, recorder, mimeType, ack, queue = Promise.resolve();
+    let video, selectedSource, stream, recorder, mimeType, ack, queue = Promise.resolve();
     let closed = false, starting = false, ownsVideo = false, buffered = 0, bytes = 0;
     const events = new AbortController();
     const on = (target, event, listener) => target.addEventListener(event, listener, { signal: events.signal });
@@ -48,8 +48,11 @@
       if (!recorder) { fail('録画開始前に停止しました。'); return; }
       if (recorder.state !== 'inactive') recorder.stop();
     }
+    const sameSource = () => video?.isConnected && (video.srcObject || video.currentSrc) === selectedSource;
+    const sourceChanged = () => fail('動画が切り替わりました。動画ページで再検出してください。');
     function start() {
       if (closed || recorder) return;
+      if (!sameSource()) { sourceChanged(); return; }
       try {
         if (video.mediaKeys) throw new Error('DRMで保護された動画は録画できません。');
         stream = video.captureStream();
@@ -91,8 +94,11 @@
       }
     }
     function select(id) {
-      video = globalThis.embeddedVideoSaverTargets?.elements.get(id);
-      if (!video?.isConnected) { fail('動画が切り替わりました。動画ページで再検出してください。'); return; }
+      const targets = globalThis.embeddedVideoSaverTargets;
+      video = targets?.elements.get(id);
+      const target = video && targets.ids?.get(video);
+      selectedSource = target?.source ?? (video?.srcObject || video?.currentSrc);
+      if (!sameSource()) { sourceChanged(); return; }
       if (busy.has(video)) { fail('この動画は別の保存画面で録画中です。'); return; }
       if (video.mediaKeys) { fail('DRMで保護された動画は録画できません。'); return; }
       busy.add(video);
@@ -101,6 +107,7 @@
       on(video, 'encrypted', () => fail('暗号化された映像を検出したため録画を中止しました。'));
       on(video, 'waitingforkey', () => fail('保護された映像を検出したため録画を中止しました。'));
       if (video.paused || video.ended || video.readyState < 2) {
+        on(video, 'loadedmetadata', () => { if (!recorder && !sameSource()) sourceChanged(); });
         on(video, 'playing', start);
         port.postMessage({ type: 'state', text: '動画のタブで再生を開始してください。再生と同時に録画が始まります。' });
       } else start();

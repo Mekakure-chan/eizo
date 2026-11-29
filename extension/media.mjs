@@ -77,6 +77,11 @@ export function videosFrom(items, pageTitle) {
     const previous = videos.get(href);
     if (previous) {
       previous.extension ||= extension;
+      if (!(previous.duration > 0) && item.duration > 0 && Number.isFinite(item.duration)) previous.duration = item.duration;
+      if (!(previous.width > 0 && previous.height > 0) && item.width > 0 && item.height > 0) {
+        previous.width = item.width;
+        previous.height = item.height;
+      }
       if (hls) previous.kind = 'hls';
       continue;
     }

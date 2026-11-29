@@ -184,6 +184,9 @@ test('a seekable TS export puts an index before the payload with correct byte ra
   let target = start + bytes.readUInt32BE(start);
   for (let i=0; i<3; i++) {
     assert.equal(bytes.toString('ascii',target+4,target+8),'moof');
+    const fragment = bytes.subarray(target,target+bytes.readUInt32BE(target));
+    const [tfhd] = muxjs.probe.findBox(fragment,['moof','traf','tfhd']);
+    assert.equal(new DataView(tfhd.buffer,tfhd.byteOffset).getUint32(4),bytes.readUInt32BE(start+12),'the seek target must begin with the indexed track');
     const entry = start+40+12*i;
     assert.equal(bytes.readUInt32BE(entry+4),45000);
     target += bytes.readUInt32BE(entry);
@@ -195,11 +198,21 @@ test('a resolution switch at segment six keeps every sample and selects the corr
   const blocks = changedArchives.tschange.map(part => part.data);
   const bytes = await indexedMovie(blocks,3.5);
   const {probe,Transmuxer} = globalThis.muxjs, find = probe.findBox;
-  const source = new Transmuxer({remux:true}), samples = [];
-  source.on('data',event => samples.push(...find(event.data,['mdat']).map(part => Buffer.from(part))));
+  const source = new Transmuxer({remux:true}), samples = new Map(), saved = new Map();
+  function collect(data, byTrack) {
+    const headers = find(data,['moof','traf','tfhd']), payloads = find(data,['mdat']);
+    assert.equal(headers.length,payloads.length);
+    for (const [i,header] of headers.entries()) {
+      const id = new DataView(header.buffer,header.byteOffset).getUint32(4);
+      if (!byTrack.has(id)) byTrack.set(id,[]);
+      byTrack.get(id).push(Buffer.from(payloads[i]));
+    }
+  }
+  source.on('data',event => collect(event.data,samples));
   for (const block of blocks) { source.push(block); source.flush(); }
   source.dispose();
-  assert.deepEqual(Array.from(find(bytes,['mdat']),part => Buffer.from(part)),samples);
+  collect(bytes,saved);
+  assert.deepEqual(saved,samples);
   const video = probe.tracks(bytes).findIndex(track => track.type === 'video');
   const desc = find(bytes,['moov','trak','mdia','minf','stbl','stsd'])[video];
   const view = b => new DataView(b.buffer,b.byteOffset,b.byteLength);
@@ -212,6 +225,7 @@ test('a resolution switch at segment six keeps every sample and selects the corr
 test('an initially video-only programme can introduce audio at segment six without moving that audio to the beginning', async () => {
   const blocks = changedArchives.tslateaudio.map(part => part.data);
   const bytes = await indexedMovie(blocks,9);
+  assert.equal(muxjs.probe.findBox(bytes,['moov','trak','edts','elst']).length,1,'the late track needs an explicit presentation offset');
   const input = new Input({formats:[MP4],source:new BlobSource(new Blob([bytes]))});
   try {
     for (const [kind,expected,start] of [['video',90,0],['audio',72,7.5]]) {

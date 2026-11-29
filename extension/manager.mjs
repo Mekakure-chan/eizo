@@ -396,7 +396,7 @@ $('record').onclick = () => acquire().catch(notice);
 $('skip-gaps').onclick = () => listAction('skip-gaps',{page:current,state}).catch(notice);
 $('retry').onclick = () => {
   if (current.job.kind === 'record') {
-    void writeState(id, current.run, { phase: 'setup', text: '', progress: null }).catch(notice);
+    void tabCommand('retry',{page:current,state}).catch(notice);
   } else {
     void acquire().catch(notice);
   }
@@ -415,9 +415,7 @@ $('grant').onclick = async () => {
 $('cancel').onclick = () => {
   if (state.phase === 'saving' && state.saveStage === 'committing') return;
   if (current.runner === 'engine' || state.backgroundSave) { void engineAction('cancel').catch(notice); return; }
-  if (state.workerTab != null) { void tabCommand('cancel',{page:current,state}).catch(notice); return; }
-  if (operation) operation.abort();
-  else if (['permission','setup','reader','method'].includes(state.phase)) void writeState(id, current.run, { phase: 'canceled', text: '取得を中止しました。', progress: null }).catch(notice);
+  void tabCommand('cancel',{page:current,state}).catch(notice);
 };
 $('stop').onclick = () => current.runner === 'engine' ? engineAction('stop').catch(notice) : tabCommand('stop',{page:current,state}).catch(notice);
 $('show').onclick = () => chrome.tabs.update(current.job.tabId, { active: true }).then(t => chrome.windows.update(t.windowId, { focused: true })).catch(notice);

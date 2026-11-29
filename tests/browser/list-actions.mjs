@@ -208,10 +208,12 @@ export async function testListOwner({context,base,top,worker,nextQueue,gate,last
   console.log('list controlled the active queue and another list, confirmed discard, and recovered when the worker tab closed');
 }
 
-export async function testListCapture({context,base,top,worker,nextQueue,readDownload}) {
+export async function testListCapture({mode,context,base,top,worker,nextQueue,readDownload}) {
+  const switching = ['capturebefore','capturewaiting'].includes(mode);
+  const paused = switching || mode === 'captureresume';
   const src = await context.newPage();
-  await src.goto(top+'/watch?case=listcapture');
-  await src.evaluate(async () => {
+  await src.goto(top+'/watch?case='+mode);
+  await src.evaluate(async paused => {
     const canvas = document.createElement('canvas'); canvas.width = 128; canvas.height = 96;
     const paint = canvas.getContext('2d'), video = document.createElement('video');
     video.muted = true; document.body.replaceChildren(video);
@@ -219,15 +221,44 @@ export async function testListCapture({context,base,top,worker,nextQueue,readDow
     const draw = () => { paint.fillStyle = frame++ % 2 ? 'navy' : 'gold'; paint.fillRect(0,0,128,96); };
     draw(); setInterval(draw,50);
     video.srcObject = canvas.captureStream(15); await video.play();
-  });
+    if (paused) {
+      video.pause();
+      window.replaceCaptureSource = async () => { video.srcObject = canvas.captureStream(15); await video.play(); };
+    }
+  },paused);
   const tabId = await worker.evaluate(async url => (await chrome.tabs.query({url}))[0].id,src.url());
   const gettingOwner = nextQueue();
   const chooser = await context.newPage(); await chooser.goto(base+'/popup.html?view=capture&tab='+tabId);
   const owner = await gettingOwner; await owner.locator('#phase[data-state="setup"]').waitFor();
   const index = await context.newPage(); await index.goto(base+'/manager.html');
-  const row = index.locator('#list li').filter({hasText:'case=listcapture'});
+  const row = index.locator('#list li').filter({hasText:'case='+mode});
   await row.getByRole('combobox',{name:'録画形式'}).selectOption('webm');
+  if (mode === 'capturebefore') {
+    await src.evaluate(() => replaceCaptureSource());
+    await worker.evaluate(tabId => chrome.scripting.executeScript({target:{tabId},files:['scan.js']}),tabId);
+  }
+  if (switching) {
+    try {
+      await button(row,'録画を開始').click();
+      if (mode === 'capturewaiting') {
+        await owner.locator('#status').filter({hasText:'再生を開始してください'}).waitFor();
+        await src.evaluate(() => replaceCaptureSource());
+      }
+      await owner.waitForFunction(() => ['failed','ready'].includes(document.getElementById('phase').dataset.state) ||
+        document.getElementById('status').textContent.includes('MiB'));
+      assert.equal(await row.locator('.phase').getAttribute('data-state'),'failed','a replacement video must never be recorded under the original title');
+      assert.match(await owner.locator('#status').innerText(),/動画が切り替わりました/);
+      console.log(mode,'stopped before recording the replacement video');
+    } finally {
+      await owner.close(); await src.close(); if (!chooser.isClosed()) await chooser.close(); await index.close();
+    }
+    return;
+  }
   await button(row,'録画を開始').click(); await phase(row,'recording');
+  if (paused) {
+    await owner.locator('#status').filter({hasText:'再生を開始してください'}).waitFor();
+    await src.evaluate(() => document.querySelector('video').play());
+  }
   assert.ok(await button(row,'元タブを閉じる').isDisabled());
   await owner.locator('#status').filter({hasText:'MiB'}).waitFor();
   await button(row,'録画を停止').click(); await phase(row,'ready');

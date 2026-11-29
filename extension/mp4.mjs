@@ -2,6 +2,7 @@ import { writeMediaBlocks } from './media.mjs';
 import { TrackTime } from './mp4-track-time.mjs';
 import { Mp4MergeError } from './mp4-merge-error.mjs';
 import { TsDescriptions } from './mp4-descriptions.mjs';
+import { trackFragments } from './mp4-fragments.mjs';
 
 // Keep the public names used by already shipped queues.
 export { Mp4MergeError, classifyMergeError } from './mp4-merge-error.mjs';
@@ -14,13 +15,18 @@ function setDuration(box, offset, scale, seconds) {
   new DataView(box.buffer, box.byteOffset, box.byteLength).setUint32(offset, value < 0xffffffff ? value : 0);
 }
 
-function finalizeHeader(bytes, seconds, find) {
+function finalizeHeader(bytes, seconds, find, delays) {
   const view = box => new DataView(box.buffer, box.byteOffset, box.byteLength);
   const [movie] = find(bytes, ['moov', 'mvhd']);
   const timescale = view(movie).getUint32(12);
   setDuration(movie, 16, timescale, seconds);
-  for (const track of find(bytes, ['moov', 'trak', 'tkhd'])) setDuration(track, 20, timescale, seconds);
-  for (const media of find(bytes, ['moov', 'trak', 'mdia', 'mdhd'])) setDuration(media, 16, view(media).getUint32(12), seconds);
+  for (const track of find(bytes, ['moov', 'trak'])) {
+    const [header] = find(track,['tkhd']), [media] = find(track,['mdia','mdhd']);
+    const scale = view(media).getUint32(12);
+    const delay = Number(delays.get(view(header).getUint32(12)) || 0n)/scale;
+    setDuration(header,20,timescale,seconds);
+    setDuration(media,16,scale,Math.max(0,seconds-delay));
+  }
 }
 
 // mux.js reports both clocks in 90 kHz ticks, even when the AAC track uses a different timescale.
@@ -115,7 +121,7 @@ function segmentIndex(trackId, entries) {
   return data;
 }
 
-function updateFragments(data, tracks, ticks, find, part) {
+function updateFragments(data, tracks, ticks, find, part, delays) {
   for (const traf of find(data, ['moof', 'traf'])) {
     const [header] = find(traf, ['tfhd']), [time] = find(traf, ['tfdt']);
     const tfhd = new DataView(header.buffer, header.byteOffset, header.byteLength);
@@ -124,12 +130,15 @@ function updateFragments(data, tracks, ticks, find, part) {
     if (!track || tfhd.getUint32(0) !== 0x3a) throw new Mp4MergeError(part + 'の映像・音声の形式を指定できませんでした。');
     tfhd.setUint32(4,track.outputId);
     tfhd.setUint32(8,track.description);
-    if (!ticks) continue;
+    if (!ticks && !delays.has(track.outputId)) continue;
     // The bundled mux.js writes 64-bit tfdt values.
     if (!time || time[0] !== 1 || time.length < 12) throw new Mp4MergeError(part + 'の再生時刻を補正できませんでした。');
     const view = new DataView(time.buffer, time.byteOffset, time.byteLength);
-    const base = view.getBigUint64(4);
-    view.setBigUint64(4,base + BigInt(Math.round(ticks * track.timescale / 90000)));
+    const base = view.getBigUint64(4) + BigInt(Math.round(ticks * track.timescale / 90000));
+    if (delays.get(track.outputId) === null) delays.set(track.outputId,base);
+    const relative = base - (delays.get(track.outputId) || 0n);
+    if (base < 0n || relative < 0n) throw new Mp4MergeError(part + 'の再生時刻を補正できませんでした。');
+    view.setBigUint64(4,relative);
   }
 }
 
@@ -192,7 +201,7 @@ async function writeTsMovie(file, ends, duration, writer, signal, progress, norm
   const {probe} = globalThis.muxjs;
   let outputPosition = 0, indexPosition, groupLength, indexTrack, firstAudio;
   const indexed = typeof writer.seek === 'function', entries = [];
-  const descriptions = new TsDescriptions(probe,indexed,ends.length);
+  const delays = new Map(), descriptions = new TsDescriptions(probe,indexed,ends.length,delays);
   for await (const {segment,part,events,audio,clock} of tsSegments(file,ends,duration,signal)) {
     if (audio && !normalizer) {
       firstAudio ??= {rate:audio.rate,channels:audio.channels,profile:audio.profile};
@@ -219,7 +228,7 @@ async function writeTsMovie(file, ends, duration, writer, signal, progress, norm
         indexTrack = (tracks.find(track => track.type === 'video') || tracks[0]).outputId;
         if (!indexed) {
           const header = descriptions.header();
-          finalizeHeader(header,duration,probe.findBox);
+          finalizeHeader(header,duration,probe.findBox,delays);
           await writeMediaBlocks(header,writer,signal);
         }
       }
@@ -229,13 +238,20 @@ async function writeTsMovie(file, ends, duration, writer, signal, progress, norm
         outputPosition += 40 + 12 * groupLength;
         await writer.seek(outputPosition);
       }
-      if (clock.offset || tracks.some(track => track.description !== 1 || track.outputId !== track.id)) {
-        for (const piece of pieces) updateFragments(piece, tracks, clock.offset, probe.findBox, part);
-        if (normalizedAudio.length) updateFragments(normalizedAudio[0],tracks,0,probe.findBox,part);
+      const primary = tracks.find(track => track.outputId === indexTrack);
+      if (indexed && !normalizer && event.type === 'combined' && primary) {
+        const fragments = trackFragments(event.data,probe.findBox);
+        if (fragments[0]?.id !== primary.id) {
+          pieces = [...fragments.filter(f => f.id === primary.id),...fragments.filter(f => f.id !== primary.id)].map(f => f.bytes);
+        }
+      }
+      if (clock.offset || delays.size || tracks.some(track => track.description !== 1 || track.outputId !== track.id)) {
+        for (const piece of pieces) updateFragments(piece, tracks, clock.offset, probe.findBox, part,delays);
+        if (normalizedAudio.length) updateFragments(normalizedAudio[0],tracks,0,probe.findBox,part,delays);
       }
       signal.throwIfAborted();
       // sidx references video when present. Put its moof at the indexed offset.
-      for (const piece of [...pieces,...normalizedAudio]) {
+      for (const piece of primary?.type === 'audio' ? [...normalizedAudio,...pieces] : [...pieces,...normalizedAudio]) {
         await writeMediaBlocks(piece,writer,signal);
         segmentSize += piece.length;
       }
@@ -256,7 +272,7 @@ async function writeTsMovie(file, ends, duration, writer, signal, progress, norm
   if (indexed) {
     // Fill the reserved prefix once. The compressed media stays at its original file offsets.
     const header = descriptions.header(), prefix = new Uint8Array(descriptions.capacity);
-    finalizeHeader(header,duration,probe.findBox);
+    finalizeHeader(header,duration,probe.findBox,delays);
     prefix.set(header);
     if (prefix.length > header.length) {
       new DataView(prefix.buffer).setUint32(header.length,prefix.length-header.length);
@@ -265,6 +281,9 @@ async function writeTsMovie(file, ends, duration, writer, signal, progress, norm
     await writer.write({type:'write',position:0,data:prefix});
     signal.throwIfAborted();
     await writer.seek(outputPosition);
+    // Some players apply an EOF-spanning sidx duration to *every* track. Keep
+    // the video index scoped to the media so a late track's edit is counted once.
+    if ([...delays.values()].some(base => base > 0n)) await writer.write(Uint8Array.of(0,0,0,8,0x66,0x72,0x65,0x65));
     signal.throwIfAborted();
   }
 }

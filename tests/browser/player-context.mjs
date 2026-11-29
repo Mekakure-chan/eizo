@@ -13,7 +13,7 @@ import { testUpdateRetry } from './update-retry.mjs';
 import { testRetryRecovery } from './retry-recovery.mjs';
 import { gapPreferenceKey } from '../../extension/queue.mjs';
 import { holdTestExports, testSaveLimit } from './save-limit.mjs';
-import { loseFinishedReply, lostReplyCases, serveDirectBody, testDirectBodies, testFinishedReply, testPickerCancel } from './save-boundaries.mjs';
+import { loseFinishedReply, lostReplyCases, serveDirectBody, testDirectBodies, testFinishedReply, testPickerCancel, testStaleCaptureActions } from './save-boundaries.mjs';
 import { seedFolderSetting, testFolderPresets, testLostFolderReply } from './folder-presets.mjs';
 import { testBrowserCompletionRecovery, testCleanupRetry, testQueuedRecovery, testRunningProbe, testSlowPanel, testStartDelivery } from './save-recovery.mjs';
 import { testDirectInline, testDirectPermission, testListCapture, testListFiles, testListFilters, testListLive, testListOwner, testProgressUpdates } from './list-actions.mjs';
@@ -485,7 +485,7 @@ try {
   });
   const downloadCount = () => worker.evaluate(async () => (await chrome.downloads.search({})).length);
   const cases = process.env.HLS_TEST_CASES?.split(',') || ['playback','moduleupdate','updateretry','retryengine','retrychoice','retrysavehandoff','retryadmission','retrycancelsave','listprogress','listfilters','directinline','directpermission','slowpanel','cleanupretry','queuerecovery','fragmentcheck','segment403','gapauto637','missingtrack','shortsound',...qualityModes,...damagedModes,'listlive','listfiles','listowner','listnative','listcapture','savelimit','wildcard','exact','private','framed','framedlegacy','parallel','latefolder','repeatname','nativefilename','observedfilename','cancelpicker','singlelive','partialicon','framedoff','topplayer','livestopinline','off','denied','frameddenied','ownerclosed','manual','live','publicframed', ...midTransfer,'preset','fileintegrity','nativefirst','folderpresets',
-    'detectroute','queueleave','queueclose','queuereload','readyroute','folderreply',...lostReplyCases,'pickerabort','directbody','emptysource',...tsCases,...tsRecoveryCases,'audioratechecks','probebegin','probefetch','probequeue','probecommit','probeorphan','browsercompletion','startunsent','startack','startunavailable','panelconnection','panelreload'];
+    'detectroute','queueleave','queueclose','queuereload','readyroute','folderreply',...lostReplyCases,'pickerabort','stalecontrols','directbody','emptysource','capturebefore','capturewaiting','captureresume',...tsCases,...tsRecoveryCases,'audioratechecks','probebegin','probefetch','probequeue','probecommit','probeorphan','browsercompletion','startunsent','startack','startunavailable','panelconnection','panelreload'];
   for (const mode of cases) {
     if (mode === 'playback') { await testSavedPlayback(context,base); continue; }
     if (mode === 'audioratechecks') { await testAudioRate(context,base); continue; }
@@ -561,6 +561,7 @@ try {
     if (mode === 'pickerabort') {
       await testPickerCancel({context,base,top,worker,nextQueue,bytes:Buffer.concat([source.video.init,source.video.media])}); continue;
     }
+    if (mode === 'stalecontrols') { await testStaleCaptureActions({context,base,top,nextQueue}); continue; }
     if (mode === 'directbody') {
       await worker.evaluate(seedFolderSetting,{name:'内容検査'});
       await testDirectBodies({context,base,top,until,bytes:Buffer.concat([source.video.init,source.video.media])}); continue;
@@ -861,8 +862,8 @@ try {
         repair:() => { repairDirectFile = true; },managerCount:() => createdManagers,bytes:Buffer.concat([source.video.init,source.video.media])});
       continue;
     }
-    if (mode === 'listcapture') {
-      await testListCapture({context,base,top,worker,nextQueue,readDownload:async () => {
+    if (['listcapture','capturebefore','capturewaiting','captureresume'].includes(mode)) {
+      await testListCapture({mode,context,base,top,worker,nextQueue,readDownload:async () => {
         const [item] = await worker.evaluate(() => chrome.downloads.search({orderBy:['-startTime'],limit:1}));
         assert.equal(item.state,'complete'); assert.equal(path.dirname(item.filename).toLowerCase(),downloads.toLowerCase());
         return {item,content:await readFile(item.filename)};

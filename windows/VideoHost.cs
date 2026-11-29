@@ -217,23 +217,50 @@ internal sealed class VideoHost
         return CheckMedia(folder, expected, expectsAudio);
     }
 
+    private static double? MediaTime(Dictionary<string, object> fields, string name)
+    {
+        double value;
+        if (double.TryParse(Field(fields, name), NumberStyles.Float, Invariant, out value) &&
+            !double.IsNaN(value) && !double.IsInfinity(value)) return value;
+        return null;
+    }
+
+    private static bool MovieTrack(Dictionary<string, object> stream)
+    {
+        object raw;
+        stream.TryGetValue("disposition", out raw);
+        var flags = raw as Dictionary<string, object>;
+        return Field(stream, "codec_type") == "video" && Field(flags, "attached_pic") != "1" && Field(flags, "timed_thumbnails") != "1";
+    }
+
     private double CheckMedia(string folder, double expected, bool expectsAudio)
     {
         var json = new StringBuilder();
-        int code = RunTool("ffprobe.exe", folder, new[] { "-v","error","-show_entries","format=duration:stream=codec_type",
+        int code = RunTool("ffprobe.exe", folder, new[] { "-v","error","-show_entries",
+            "format=format_name,start_time,duration:stream=codec_type,start_time,duration:stream_disposition=attached_pic,timed_thumbnails",
             "-of","json","media.mp4" }, s => json.AppendLine(s), s => {});
         if (code != 0) throw new UserError("保存したMP4を読み取れませんでした。");
         var result = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json.ToString());
         object streams, format;
-        if (!result.TryGetValue("streams", out streams) || !result.TryGetValue("format", out format))
+        if (result == null || !result.TryGetValue("streams", out streams) || !(streams is System.Collections.IEnumerable) ||
+            !result.TryGetValue("format", out format) || !(format is Dictionary<string, object>))
             throw new UserError("保存したMP4の映像情報を読み取れませんでした。");
-        var types = ((System.Collections.IEnumerable)streams).Cast<Dictionary<string, object>>().Select(s => Field(s, "codec_type")).ToArray();
-        if (!types.Contains("video") || (expectsAudio && !types.Contains("audio"))) throw new UserError("必要な映像または音声トラックを取得できませんでした。");
-        double actual;
-        if (!double.TryParse(Field((Dictionary<string, object>)format, "duration"), NumberStyles.Float, Invariant, out actual) ||
-            double.IsNaN(actual) || double.IsInfinity(actual) || actual <= 0 || actual < expected - Math.Max(2, Math.Min(10, expected * 0.01)))
+        var header = (Dictionary<string, object>)format;
+        if (!Field(header, "format_name").Split(',').Contains("mp4")) throw new UserError("取得したファイルはMP4形式ではありません。");
+        var tracks = ((System.Collections.IEnumerable)streams).OfType<Dictionary<string, object>>().ToArray();
+        var movies = tracks.Where(MovieTrack).ToArray();
+        if (movies.Length == 0 || (expectsAudio && !tracks.Any(s => Field(s, "codec_type") == "audio")))
+            throw new UserError("必要な映像または音声トラックを取得できませんでした。");
+        double? actual = MediaTime(header, "duration");
+        double minimum = expected - Math.Max(2, Math.Min(10, expected * 0.01));
+        if (!actual.HasValue || actual.Value <= 0 || actual.Value < minimum)
             throw new UserError("MP4の長さが全編の長さに足りないため、保存を中止しました。");
-        return actual;
+        // Audio may continue after a truncated video. A late first frame or an unknown track end is not evidence of truncation.
+        double? start = MediaTime(header, "start_time");
+        if (expected > 0 && start.HasValue && movies.Select(s => MediaTime(s, "start_time") + MediaTime(s, "duration"))
+            .All(end => end.HasValue && end.Value < start.Value + minimum))
+            throw new UserError("MP4の映像が予定より早く終了しているため、保存を中止しました。");
+        return actual.Value;
     }
 
     private void StreamFile(string path)

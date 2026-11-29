@@ -6,7 +6,7 @@ import { requireOrigins } from './jobs.mjs';
 import { safeName, timeLabel, writeMediaBlocks } from './media.mjs';
 import { wholeBodyLength } from './http-complete.mjs';
 import { exportTsAsMp4 } from './mp4.mjs';
-import { checkMp4FileDuration } from './mp4-duration.mjs';
+import { checkMp4FileDuration, checkTrackDuration } from './mp4-duration.mjs';
 import { Mp4MergeError } from './mp4-merge-compat.mjs';
 import { checkWholeHelper, downloadWhole, nativePermission } from './whole.mjs';
 import { recordVideo } from './recording.mjs';
@@ -100,7 +100,7 @@ async function readFile(run, name, bytes) {
   }
 }
 
-async function checkMatroskaFile(file, extension, signal) {
+async function checkMatroskaFile(file, extension, expected, signal) {
   const {Input, BlobSource, WEBM, MATROSKA, EncodedPacketSink} = await import('./vendor/mediabunny-1.66.2.mjs');
   signal.throwIfAborted();
   const label = extension === 'webm' ? 'WebM' : 'MKV';
@@ -109,14 +109,15 @@ async function checkMatroskaFile(file, extension, signal) {
   signal.addEventListener('abort',dispose,{once:true});
   try {
     if (!await input.canRead()) throw new Error('取得したデータを' + label + 'として読み取れませんでした。');
-    // A header alone is not a video. Reading a single packet avoids scanning or rewriting the file.
-    for (const track of await input.getTracks()) {
-      if (track.type !== 'video' && track.type !== 'audio') continue;
-      if ((await new EncodedPacketSink(track).getFirstPacket())?.data.byteLength) {
-        return await input.getFormat() === MATROSKA ? 'mkv' : extension;
-      }
+    const track = await input.getPrimaryVideoTrack() || await input.getPrimaryAudioTrack();
+    const first = track && await new EncodedPacketSink(track).getFirstPacket();
+    if (!first?.data.byteLength) throw new Error('取得した' + label + 'に映像・音声のデータがありません。');
+    if (expected > 0 && Number.isFinite(expected)) {
+      // The container can still announce the full duration after its last video frames were lost.
+      const end = await track.computeDurationOrNull();
+      checkTrackDuration(track.type === 'video' ? '映像' : 'メディア', expected, end == null ? 0 : end - await track.getFirstTimestamp());
     }
-    throw new Error('取得した' + label + 'に映像・音声のデータがありません。');
+    return await input.getFormat() === MATROSKA ? 'mkv' : extension;
   } finally {
     signal.removeEventListener('abort',dispose);
     dispose();
@@ -248,7 +249,7 @@ export async function acquireMedia(page, { signal, stop, report, recordFormat, s
       if (!result.live && (result.kind === 'file' || job.kind === 'file') && result.extension === 'mp4') {
         await checkMp4FileDuration(file, result.duration, signal, {hlsArchive:job.kind === 'hls'});
       } else if (job.kind === 'file' && ['webm','mkv'].includes(result.extension)) {
-        result.extension = await checkMatroskaFile(file,result.extension,signal);
+        result.extension = await checkMatroskaFile(file,result.extension,result.duration,signal);
       }
       result.bytes = size;
     }
@@ -257,7 +258,12 @@ export async function acquireMedia(page, { signal, stop, report, recordFormat, s
     return { extension: result.extension, raw: result.kind === 'ts', bytes: result.bytes, duration: result.duration || 0,
       interruption: result.interruption || '', sourceReadError: !!result.sourceReadError,
       ...(result.omittedRanges ? {omittedRanges:result.omittedRanges, sourceDuration:result.sourceDuration} : {}) };
-  } catch (error) { await writer.abort().catch(() => {}); throw error; }
+  } catch (error) {
+    await writer.abort().catch(() => {});
+    // A short direct file failed acquisition. There was no MP4 merge to retry.
+    if (job.kind === 'file' && error instanceof Mp4MergeError) throw new Error(error.message, {cause:error});
+    throw error;
+  }
 }
 
 export async function openExport(run, ext) {

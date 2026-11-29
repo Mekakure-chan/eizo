@@ -55,8 +55,14 @@
       const label = video.getAttribute('aria-label') || video.title;
       const current = video.currentSrc;
       if ((current || video.srcObject) && typeof video.captureStream === 'function' && video.videoWidth > 0) {
-        if (!targets.ids.has(video)) targets.ids.set(video, String(++targets.next));
-        const id = targets.ids.get(video);
+        const source = video.srcObject || current;
+        let target = targets.ids.get(video);
+        if (target?.source !== source) {
+          // Older scans stored only the ID. Keep it for a player already selected in this document.
+          target = {id:typeof target === 'string' ? target : String(++targets.next),source};
+          targets.ids.set(video,target);
+        }
+        const id = target.id;
         targets.elements.set(id, video);
         players.push({ id, label: label || pageTitle || 'ページ内の動画', width: video.videoWidth, height: video.videoHeight });
       }
