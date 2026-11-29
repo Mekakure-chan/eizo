@@ -1,6 +1,109 @@
 import assert from 'node:assert/strict';
 import { openLegacyFile } from './list-actions.mjs';
 
+function savedFiles(page, folder) {
+  return page.evaluate(async folder => {
+    const dir=await (await navigator.storage.getDirectory()).getDirectoryHandle(folder), files={};
+    for await (const file of dir.values()) files[file.name]=[...new Uint8Array(await (await file.getFile()).arrayBuffer())];
+    return files;
+  },folder);
+}
+
+export async function testStartDelivery({mode,folder,context,base,top,worker,startFromToolbar,until,requests,bytes}) {
+  const src = await context.newPage(), list = await context.newPage();
+  const name = 'parallel-export-probe.mp4', pageUrl=top+'/file-watch?case='+mode;
+  try {
+    await list.goto(base+'/manager.html');
+    await src.goto(pageUrl);
+    await src.evaluate(url => { document.querySelector('[property="og:video"]').content=url; },top+'/'+name+'?case='+mode);
+    const {id,tabId} = await list.evaluate(async url => ({
+      id:await (await import('./queue.mjs')).pageId(url),tabId:(await chrome.tabs.query({url}))[0].id
+    }),pageUrl);
+    await worker.evaluate(({id,mode}) => {
+      const send = chrome.runtime.sendMessage;
+      globalThis.startAttempts=0;
+      globalThis.restoreStart = () => { chrome.runtime.sendMessage=send; delete globalThis.restoreStart; };
+      chrome.runtime.sendMessage = async function(msg,...args) {
+        if (msg?.destination !== 'hls-engine' || msg.action !== 'start' || msg.page.id !== id) return send.call(this,msg,...args);
+        if (++globalThis.startAttempts > 1 && mode !== 'startunavailable') return send.call(this,msg,...args);
+        if (mode === 'startack') await send.call(this,msg,...args);
+        throw Error('The message port closed before a response was received.');
+      };
+    },{id,mode});
+    await startFromToolbar(src,tabId);
+    const row = list.locator('#list li[data-id="'+id+'"] .phase');
+    await until(async () => (await row.count()) && ['failed','saved'].includes(await row.getAttribute('data-state')),'first-click download result');
+    const saved = mode !== 'startunavailable';
+    assert.equal(await row.getAttribute('data-state'),saved ? 'saved' : 'failed');
+    assert.equal(await worker.evaluate(() => globalThis.startAttempts),mode === 'startack' ? 1 : 2);
+    assert.equal(requests.filter(r => r.scenario === mode && r.leaf === name).length,saved ? 1 : 0);
+    assert.deepEqual(await savedFiles(list,folder),saved ? {[name]:[...bytes]} : {});
+    console.log(mode,'checked start attempts, media requests and output files');
+  } finally {
+    await worker.evaluate(() => globalThis.restoreStart?.());
+    await src.close(); await list.close();
+  }
+}
+
+export async function testRunningProbe({mode,folder,context,base,top,worker,startFromToolbar,release,until,bytes}) {
+  const src = await context.newPage(), list = await context.newPage();
+  const name = 'parallel-export-probe.mp4';
+  const phase = {probebegin:'queued',probefetch:'fetching',probequeue:'saveQueued',probecommit:'saving'}[mode];
+  try {
+    await list.goto(base+'/manager.html');
+    await src.goto(top+'/file-watch?case='+mode);
+    await src.evaluate(url => { document.querySelector('[property="og:video"]').content=url; },top+'/'+name+'?variant=list-held&case='+mode);
+    const {id,tabId} = await list.evaluate(async url => ({
+      id:await (await import('./queue.mjs')).pageId(url), tabId:(await chrome.tabs.query({url}))[0].id
+    }),src.url());
+    if (mode !== 'probefetch') {
+      if (mode === 'probebegin') await list.evaluate(id => localStorage.setItem('fixture-pause-claim',id),id);
+      const lockName = {probebegin:'fixture-claim/'+id,probequeue:'embedded-video-saver/export/0',probecommit:'fixture-commit/'+name}[mode];
+      await list.evaluate(key => new Promise(granted => {
+        void navigator.locks.request(key,() => new Promise(resolve => { window.resumeSave=resolve; granted(); }));
+      }),lockName);
+      release();
+    }
+    await startFromToolbar(src,tabId);
+    const entry = () => list.evaluate(async id => (await (await import('./queue.mjs')).readEntry(id)).state,id);
+    await until(async () => { const s=await entry(); return s?.phase === phase && (mode !== 'probecommit' || s.saveStage === 'committing'); },'active job at '+phase);
+    if (mode === 'probebegin') await until(() => list.evaluate(async id =>
+      (await navigator.locks.query()).pending.some(lock => lock.name === 'fixture-claim/'+id),id),'admitted job before its first queue update');
+    await src.close();
+    const {run} = await entry();
+    for (const lost of ['rejected','empty','no-receiver','both-empty','both-missing']) {
+      await worker.evaluate(({run,lost}) => {
+        const send = chrome.runtime.sendMessage;
+        globalThis.probeHits=0;
+        chrome.runtime.sendMessage = async function(msg,...args) {
+          if (msg?.destination === 'hls-engine' && ((msg.action === 'running?' && msg.run === run) ||
+              (msg.action === 'idle?' && lost.startsWith('both-')))) {
+            globalThis.probeHits++;
+            if (lost.endsWith('empty')) return undefined;
+            throw Error(lost === 'rejected' ? 'The message port closed before a response was received.' : 'Could not establish connection. Receiving end does not exist.');
+          }
+          return send.call(this,msg,...args);
+        };
+        globalThis.restoreProbe = () => { chrome.runtime.sendMessage=send; delete globalThis.restoreProbe; };
+      },{run,lost});
+      try {
+        await list.evaluate(({id,run}) => chrome.runtime.sendMessage({op:'queue-recover',id,run}),{id,run});
+        assert.ok(await worker.evaluate(() => globalThis.probeHits > 0),'the worker checked the active job');
+        assert.equal((await entry()).phase,phase,lost+' liveness reply must preserve an active job');
+      } finally { await worker.evaluate(() => globalThis.restoreProbe()); }
+    }
+    release(); await list.evaluate(() => window.resumeSave?.());
+    await list.locator('#list li[data-id="'+id+'"] .phase[data-state="saved"]').waitFor();
+    assert.deepEqual(await savedFiles(list,folder),{[name]:[...bytes]});
+    console.log(mode,'retained live work after inconclusive replies and saved exactly one complete file');
+  } finally {
+    release(); await list.evaluate(() => window.resumeSave?.()).catch(() => {});
+    if (mode === 'probebegin') await list.evaluate(() => localStorage.removeItem('fixture-pause-claim'));
+    if (!src.isClosed()) await src.close();
+    await list.close();
+  }
+}
+
 export async function testCleanupRetry({context, base, top, bytes}) {
   const probe = await context.newPage();
   try {
@@ -149,11 +252,11 @@ export async function testSlowPanel({context,base,top,cdn,worker,startFromToolba
   }
 }
 
-export async function testQueuedRecovery({context, base, top, worker, nextQueue, bytes}) {
+export async function testQueuedRecovery({mode, context, base, top, worker, nextQueue, bytes}) {
   const original = await context.newPage(), index = await context.newPage();
-  const folderName = '書き出し復旧テスト';
+  const folderName = '書き出し復旧テスト-'+mode;
   try {
-    await original.goto(top + '/file-watch?case=queue-recovery');
+    await original.goto(top + '/file-watch?case='+mode);
     const tabId = await worker.evaluate(async url => (await chrome.tabs.query({url}))[0].id, original.url());
     await index.goto(base + '/manager.html');
     const owner = await openLegacyFile(index,original,tabId,nextQueue);
@@ -161,7 +264,7 @@ export async function testQueuedRecovery({context, base, top, worker, nextQueue,
     await original.close();
     await owner.close();
     await index.bringToFront();
-    const row = index.locator('#list li').filter({hasText:'case=queue-recovery'});
+    const row = index.locator('#list li').filter({hasText:'case='+mode});
     await row.locator('.phase[data-state="ready"]').waitFor();
     await index.evaluate(async name => {
       sessionStorage.setItem('fixture-folder', name);
@@ -175,6 +278,15 @@ export async function testQueuedRecovery({context, base, top, worker, nextQueue,
     await index.locator('#choose-folder').click();
     await row.locator('.phase[data-state="saveQueued"]').waitFor();
     await worker.evaluate(() => chrome.offscreen.closeDocument());
+    if (mode === 'probeorphan') await worker.evaluate(async () => {
+      await chrome.offscreen.createDocument({url:'engine.html',reasons:['BLOBS'],justification:'Local queue recovery test'});
+      const send = chrome.runtime.sendMessage;
+      chrome.runtime.sendMessage = function(msg,...args) {
+        if (msg?.destination === 'hls-engine' && ['running?','idle?'].includes(msg.action)) return Promise.resolve(undefined);
+        return send.call(this,msg,...args);
+      };
+      globalThis.restoreOrphanProbe = () => { chrome.runtime.sendMessage=send; delete globalThis.restoreOrphanProbe; };
+    });
     await index.reload();
     try { await row.locator('.phase[data-state="ready"]').waitFor({timeout:5000}); }
     catch (error) { throw new Error('List did not recover the terminated background export: ' + await row.innerText(), {cause:error}); }
@@ -190,6 +302,7 @@ export async function testQueuedRecovery({context, base, top, worker, nextQueue,
     assert.deepEqual(Buffer.from(output[0]),bytes);
     console.log('reopened only the download list after losing the waiting background writer and saved the original bytes once');
   } finally {
+    if (mode === 'probeorphan') await worker.evaluate(() => globalThis.restoreOrphanProbe?.());
     if (await index.locator('#clear-folder').isVisible()) {
       await index.locator('#clear-folder').click();
       await index.locator('#folder-name').filter({hasText:'毎回選択'}).waitFor();

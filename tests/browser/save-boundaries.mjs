@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { openLegacyFile } from './list-actions.mjs';
 
 export const lostReplyCases = ['finishready','finishsaved','readyack','savedack','readyunsent','savedunsent',
@@ -11,6 +12,10 @@ export function loseFinishedReply() {
   let delayed;
   chrome.runtime.sendMessage = async (...args) => {
     const msg = args[0], key = msg?.op === 'write' ? msg.state.phase : msg?.op;
+    if (msg?.destination === 'hls-host' && key === 'fetching' && msg.expectedPhase === 'queued' &&
+        localStorage.getItem('fixture-pause-claim') === msg.id) {
+      await navigator.locks.request('fixture-claim/'+msg.id,() => {});
+    }
     if (delayed && msg?.id === delayed[0].id && msg.op === 'state') {
       const snapshot = await send(...args);
       const original = delayed;
@@ -103,6 +108,9 @@ export async function testFinishedReply({mode,context,base,top,startFromToolbar,
   }
 }
 
+const webm = await readFile(new URL('../fixtures/blue-frames.webm',import.meta.url));
+const mkv = await readFile(new URL('../fixtures/blue-frames.mkv',import.meta.url));
+
 export function serveDirectBody(res, path, video) {
   const mode = path.split('/')[2];
   const samples = {
@@ -111,7 +119,14 @@ export function serveDirectBody(res, path, video) {
     onlyInit:['application/octet-stream',video.init],
     cutPayload:['video/mp4',Buffer.concat([video.init,video.media.subarray(0,video.media.lastIndexOf('mdat')+7)])],
     good:['application/octet-stream',Buffer.concat([video.init,video.media])],
-    wrongSuffix:['video/mp4',Buffer.concat([video.init,video.media])]
+    wrongSuffix:['video/mp4',Buffer.concat([video.init,video.media])],
+    webmHtml:['video/webm','<!doctype html><title>Video unavailable</title>'],
+    mkvJson:['application/octet-stream','{"error":"Video unavailable"}'],
+    webmNoFrames:['video/webm',webm.subarray(0,webm.indexOf(Buffer.from('1f43b675','hex')))],
+    goodWebm:['video/webm',webm],
+    goodMkv:['application/octet-stream',mkv],
+    webmAsMkv:['video/x-matroska',webm],
+    mkvAsWebm:['video/webm',mkv]
   };
   const [type,content] = samples[mode];
   res.writeHead(200,{'Content-Type':type,'Content-Length':Buffer.byteLength(content)}).end(content);
@@ -122,8 +137,9 @@ export async function testDirectBodies({context,base,top,until,bytes}) {
   try {
     await list.goto(base+'/manager.html');
     const phases = {};
-    for (const mode of ['problem','wrongBody','onlyInit','cutPayload','good','wrongSuffix']) {
-      const ext = ['problem','wrongSuffix'].includes(mode) ? 'webm' : 'mp4';
+    const extensions = {problem:'webm',wrongBody:'mp4',onlyInit:'mp4',cutPayload:'mp4',good:'mp4',wrongSuffix:'webm',
+      webmHtml:'webm',mkvJson:'mkv',webmNoFrames:'webm',goodWebm:'webm',goodMkv:'mkv',webmAsMkv:'mkv',mkvAsWebm:'webm'};
+    for (const [mode,ext] of Object.entries(extensions)) {
       const url = top+'/direct-body/'+mode+'/sample.'+ext;
       const id = await list.evaluate(async ({mode,ext,url}) => {
         const {openTransfer} = await import('./jobs.mjs');
@@ -134,6 +150,16 @@ export async function testDirectBodies({context,base,top,until,bytes}) {
         const state = await list.evaluate(async id => (await (await import('./queue.mjs')).readEntry(id)).state,id);
         return ['failed','mergeFailed','saved'].includes(phases[mode] = state?.phase);
       },'final state for '+mode);
+      if (['webmHtml','mkvJson','webmNoFrames'].includes(mode)) {
+        const failure = await list.evaluate(async id => {
+          const {state} = await (await import('./queue.mjs')).readEntry(id);
+          const root = await (await navigator.storage.getDirectory()).getDirectoryHandle('download-queue-v1');
+          try { await root.getDirectoryHandle(state.run); return {temporary:true,text:state.text}; }
+          catch (error) { if (error.name !== 'NotFoundError') throw error; return {temporary:false,text:state.text}; }
+        },id);
+        assert.match(failure.text,/取得した.*(?:読み取れませんでした|データがありません)/);
+        assert.equal(failure.temporary,false,'release the unusable response before reporting failure');
+      }
     }
     const files = await list.evaluate(async () => {
       const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('内容検査');
@@ -141,8 +167,10 @@ export async function testDirectBodies({context,base,top,until,bytes}) {
       for await (const file of dir.values()) entries[file.name] = [...new Uint8Array(await (await file.getFile()).arrayBuffer())];
       return entries;
     });
-    assert.deepEqual(phases,{problem:'failed',wrongBody:'failed',onlyInit:'failed',cutPayload:'failed',good:'saved',wrongSuffix:'saved'});
-    assert.deepEqual(files,{'good.mp4':[...bytes],'wrongSuffix.mp4':[...bytes]});
+    assert.deepEqual(phases,{problem:'failed',wrongBody:'failed',onlyInit:'failed',cutPayload:'failed',good:'saved',wrongSuffix:'saved',
+      webmHtml:'failed',mkvJson:'failed',webmNoFrames:'failed',goodWebm:'saved',goodMkv:'saved',webmAsMkv:'saved',mkvAsWebm:'saved'});
+    assert.deepEqual(files,{'good.mp4':[...bytes],'wrongSuffix.mp4':[...bytes],
+      'goodWebm.webm':[...webm],'goodMkv.mkv':[...mkv],'webmAsMkv.mkv':[...webm],'mkvAsWebm.mkv':[...mkv]});
     console.log('rejected non-video and incomplete HTTP 200 responses and saved complete direct files under the reported video format');
   } finally { await list.close(); }
 }

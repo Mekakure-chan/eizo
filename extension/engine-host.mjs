@@ -29,6 +29,24 @@ async function messageEngine(fields) {
   }
 }
 
+async function holdsRunLock(run) {
+  const name = runLock(run);
+  const {held,pending} = await navigator.locks.query();
+  return [...held,...pending].some(lock => lock.name === name || lock.name === name+'/engine');
+}
+
+async function sendInitialStart(request) {
+  const run = request.page.run;
+  // queue-add keeps the new run's queue lock until this initial command is acknowledged.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const reply = await messageEngine(request).catch(() => null);
+    if (reply != null) return reply;
+    const status = await messageEngine({action:'running?',run}).catch(() => null);
+    if (status?.running || await holdsRunLock(run)) return {ok:true};
+  }
+  return null;
+}
+
 // Every engine registers its listener before accepting work. No receiver in a loaded
 // offscreen document means its module did not start; an active engine explicitly answers false.
 async function engineIsIdle() {
@@ -62,7 +80,8 @@ async function sendCommand(page, action, raw, requireRunning, folderCheck) {
     await chrome.offscreen.createDocument({url:'engine.html', reasons:['IFRAME_SCRIPTING','BLOBS'],
       justification:'元のタブに進捗を表示し、HLSや動画ファイルの取得と保存をバックグラウンドで続けます。'});
   }
-  const reply = await messageEngine({action,page,raw,requireRunning,folderCheck,tsMode});
+  const request = {action,page,raw,requireRunning,folderCheck,tsMode};
+  const reply = action === 'start' ? await sendInitialStart(request) : await messageEngine(request);
   if (reply == null) await retireIdleEngine();
   if (!reply?.ok) throw new Error(reply?.error || 'バックグラウンドの取得処理を開始できません。');
   // Earlier engines acknowledged every action, even ones they silently ignored.
@@ -124,9 +143,16 @@ async function sendView(page, state) {
 
 async function recover(page, state) {
   if (!['fetching','saveQueued','saving','queued'].includes(state?.phase)) return;
-  const running = await lifecycle(async () => await activeDocument() &&
-    (await messageEngine({action:'running?',run:page.run}).catch(() => null))?.running);
-  if (running) return;
+  const stopped = await lifecycle(async () => {
+    if (!await activeDocument()) return true;
+    const reply = await messageEngine({action:'running?',run:page.run});
+    if (typeof reply?.running === 'boolean') return !reply.running;
+    // A missing reply is ambiguous. The engine holds its task lock even before
+    // its first queue update. Older engines hold the file lock during I/O.
+    if (await holdsRunLock(page.run)) return false;
+    return engineIsIdle();
+  }).catch(() => false);
+  if (!stopped) return;
   if (state.phase === 'saveQueued') return {...state,phase:'ready',backgroundSave:false,saveStage:null,
     text:'保存の順番待ちが中断しました。「保存」で再開できます。',progress:null};
   frameStatus.delete(page.run); readers.delete(page.run);

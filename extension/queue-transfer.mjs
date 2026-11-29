@@ -108,6 +108,30 @@ async function readFile(run, name, bytes) {
   }
 }
 
+async function checkMatroskaFile(file, extension, signal) {
+  const {Input, BlobSource, WEBM, MATROSKA, EncodedPacketSink} = await import('./vendor/mediabunny-1.66.2.mjs');
+  signal.throwIfAborted();
+  const label = extension === 'webm' ? 'WebM' : 'MKV';
+  const input = new Input({formats:[WEBM,MATROSKA],source:new BlobSource(file,{useStreamReader:false})});
+  const dispose = () => input.dispose();
+  signal.addEventListener('abort',dispose,{once:true});
+  try {
+    if (!await input.canRead()) throw new Error('取得したデータを' + label + 'として読み取れませんでした。');
+    // A header alone is not a video. Reading a single packet avoids scanning or rewriting the file.
+    for (const track of await input.getTracks()) {
+      if (track.type !== 'video' && track.type !== 'audio') continue;
+      if ((await new EncodedPacketSink(track).getFirstPacket())?.data.byteLength) {
+        return await input.getFormat() === MATROSKA ? 'mkv' : extension;
+      }
+    }
+    throw new Error('取得した' + label + 'に映像・音声のデータがありません。');
+  } finally {
+    signal.removeEventListener('abort',dispose);
+    dispose();
+    signal.throwIfAborted();
+  }
+}
+
 async function openPair(run, result, signal) {
   const { preparePair } = await import('./paired-mp4.mjs');
   const [video, audio] = await Promise.all([
@@ -230,6 +254,8 @@ export async function acquireMedia(page, { signal, stop, report, recordFormat, s
       if (!size || (result.bytes !== undefined && result.bytes !== size)) throw new Error('取得した動画データが不完全です。');
       if (!result.live && (result.kind === 'file' || job.kind === 'file') && result.extension === 'mp4') {
         await checkMp4FileDuration(file, result.duration, signal, {hlsArchive:job.kind === 'hls'});
+      } else if (job.kind === 'file' && ['webm','mkv'].includes(result.extension)) {
+        result.extension = await checkMatroskaFile(file,result.extension,signal);
       }
       result.bytes = size;
     }

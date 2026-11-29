@@ -213,7 +213,8 @@ function start(request) {
   }
   const task = {action, folderCheck, controller:new AbortController(), stop:new AbortController()};
   tasks.set(page.run,task);
-  task.done = perform(request,task.controller,task.stop).catch(async error => {
+  // The worker can check this lock if a status reply is lost. Chrome releases it when the document closes.
+  task.done = navigator.locks.request(runLock(page.run)+'/engine',() => perform(request,task.controller,task.stop)).catch(async error => {
     const fail = expectedPhase => host('write',{id:page.id,run:page.run,expectedPhase,state:{phase:'failed',progress:null,text:error.message}});
     if (action === 'retry-update') {
       if (!await fail('updateRetry')) await fail('fetching');

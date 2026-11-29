@@ -14,7 +14,7 @@ import { gapPreferenceKey } from '../../extension/queue.mjs';
 import { holdTestExports, testSaveLimit } from './save-limit.mjs';
 import { loseFinishedReply, lostReplyCases, serveDirectBody, testDirectBodies, testFinishedReply, testPickerCancel } from './save-boundaries.mjs';
 import { seedFolderSetting, testFolderPresets, testLostFolderReply } from './folder-presets.mjs';
-import { testCleanupRetry, testQueuedRecovery, testSlowPanel } from './save-recovery.mjs';
+import { testCleanupRetry, testQueuedRecovery, testRunningProbe, testSlowPanel, testStartDelivery } from './save-recovery.mjs';
 import { testDirectInline, testDirectPermission, testListCapture, testListFiles, testListFilters, testListLive, testListOwner, testProgressUpdates } from './list-actions.mjs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -238,7 +238,8 @@ function watchPage(req, res) {
       .end('<!doctype html><title>Local file</title><meta property="og:video" content="/clip.mp4' + (variant ? '?variant='+encodeURIComponent(variant) : '') + '">');
     return;
   }
-  if (url.pathname === '/clip.mp4') {
+  if (url.pathname === '/clip.mp4' || url.pathname === '/parallel-export-probe.mp4') {
+    if (url.pathname === '/parallel-export-probe.mp4') requests.push({scenario:mode,leaf:'parallel-export-probe.mp4'});
     const bytes = Buffer.concat([source.video.init, source.video.media]);
     const variant = url.searchParams.get('variant');
     if (variant === 'list-held' || variant === 'retry-held') {
@@ -462,11 +463,27 @@ try {
   });
   const downloadCount = () => worker.evaluate(async () => (await chrome.downloads.search({})).length);
   const cases = process.env.HLS_TEST_CASES?.split(',') || ['playback','moduleupdate','updateretry','retryengine','retrychoice','retrysavehandoff','retryadmission','retrycancelsave','listprogress','listfilters','directinline','directpermission','slowpanel','cleanupretry','queuerecovery','fragmentcheck','segment403','gapauto637','missingtrack','shortsound',...qualityModes,...damagedModes,'listlive','listfiles','listowner','listnative','listcapture','savelimit','wildcard','exact','private','framed','framedlegacy','parallel','latefolder','repeatname','nativefilename','observedfilename','cancelpicker','singlelive','partialicon','framedoff','topplayer','livestopinline','off','denied','frameddenied','ownerclosed','manual','live','publicframed', ...midTransfer,'preset','fileintegrity','nativefirst','folderpresets',
-    'detectroute','queueleave','queueclose','queuereload','readyroute','folderreply',...lostReplyCases,'pickerabort','directbody',...tsCases,...tsRecoveryCases,'panelconnection','panelreload'];
+    'detectroute','queueleave','queueclose','queuereload','readyroute','folderreply',...lostReplyCases,'pickerabort','directbody',...tsCases,...tsRecoveryCases,'probebegin','probefetch','probequeue','probecommit','probeorphan','startunsent','startack','startunavailable','panelconnection','panelreload'];
   for (const mode of cases) {
     if (mode === 'playback') { await testSavedPlayback(context,base); continue; }
     if (mode === 'moduleupdate') { await testModuleUpdate({context,base,cdn,project,extension}); continue; }
     await worker.evaluate(seedFolderSetting);
+    if (['startunsent','startack','startunavailable'].includes(mode)) {
+      const folder = 'start-'+mode;
+      await worker.evaluate(seedFolderSetting,{name:folder});
+      await testStartDelivery({mode,folder,context,base,top,worker,startFromToolbar,until,requests,bytes:Buffer.concat([source.video.init,source.video.media])});
+      continue;
+    }
+    if (['probebegin','probefetch','probequeue','probecommit'].includes(mode)) {
+      const folder = 'running-'+mode;
+      await worker.evaluate(seedFolderSetting,{name:folder});
+      let release;
+      releases.set('list-held',new Promise(resolve => { release=resolve; }));
+      try {
+        await testRunningProbe({mode,folder,context,base,top,worker,startFromToolbar,release,until,bytes:Buffer.concat([source.video.init,source.video.media])});
+      } finally { release(); releases.delete('list-held'); }
+      continue;
+    }
     if (tsRecoveryCases.includes(mode)) {
       await testTsSaveRecovery({mode,context,base,top,worker,nextQueue,until,bytes:tsFixture,
         allowSave:allow => session.send('Browser.setDownloadBehavior',{behavior:allow ? 'allow' : 'deny',downloadPath:downloads})});
@@ -776,8 +793,8 @@ try {
       await testCleanupRetry({context,base,top,bytes:Buffer.concat([source.video.init,source.video.media])});
       continue;
     }
-    if (mode === 'queuerecovery') {
-      await testQueuedRecovery({context,base,top,worker,nextQueue,bytes:Buffer.concat([source.video.init,source.video.media])});
+    if (mode === 'queuerecovery' || mode === 'probeorphan') {
+      await testQueuedRecovery({mode,context,base,top,worker,nextQueue,bytes:Buffer.concat([source.video.init,source.video.media])});
       continue;
     }
     if (mode === 'slowpanel') {
