@@ -3,11 +3,13 @@ import { TrackTime } from './mp4-track-time.mjs';
 import { Mp4MergeError } from './mp4-merge-error.mjs';
 import { TsDescriptions } from './mp4-descriptions.mjs';
 import { trackFragments } from './mp4-fragments.mjs';
+import { precedingFrameDuration, repairFinalFrame } from './ts-tail.mjs';
 
 // Keep the public names used by already shipped queues.
 export { Mp4MergeError, classifyMergeError } from './mp4-merge-error.mjs';
 
 const boundaryError = () => new Mp4MergeError('取得したTSの長さと区間の記録が一致しません。');
+class InvalidSegmentDuration extends Mp4MergeError {}
 
 function setDuration(box, offset, scale, seconds) {
   // The bundled mux.js generator emits version-zero movie and track headers.
@@ -37,6 +39,7 @@ function tsTimeline(muxer) {
     muxer.on(kind + 'SegmentTimingInfo', value => timing.set(kind, value));
   }
   return {
+    repairTail(events, previousTicks, seconds) { repairFinalFrame(timing.get('video'),events,previousTicks,seconds); },
     advance(part, audio) {
       if (!timing.size) throw new Mp4MergeError(part + 'の再生時刻を読み取れませんでした。');
       const sound = timing.get('audio');
@@ -57,7 +60,7 @@ function tsTimeline(muxer) {
       }
       const rewinds = [];
       for (const [kind, {start, end, prependedContentDuration}] of timing) {
-        if (!(end.dts > start.dts)) throw new Mp4MergeError(part + 'の終了時刻が開始時刻より後になっていません。');
+        if (!(end.dts > start.dts)) throw new InvalidSegmentDuration(part + 'の終了時刻が開始時刻より後になっていません。');
         const last = tracks.get(kind);
         // At a reset, a new AAC track can precede the first video frame by one audio packet.
         if (last && joining && earliest <= last.start && start.dts + offset < last.end) {
@@ -144,7 +147,7 @@ function updateFragments(data, tracks, ticks, find, part, delays) {
 
 class AudioFormatChange extends Mp4MergeError {}
 
-async function* tsSegments(file, ends, duration, signal, audioOnly = false) {
+async function* tsSegments(file, ends, duration, signal, {audioOnly=false,finalPartDuration=0,checkPrefix=false} = {}) {
   const {Transmuxer} = globalThis.muxjs;
   let events = [], audio, emitted = false;
   const muxer = new Transmuxer({remux:true,keepOriginalTimestamps:false,onAudioFrames(frames,track) {
@@ -156,12 +159,12 @@ async function* tsSegments(file, ends, duration, signal, audioOnly = false) {
       changedRate:different?.samplerate,changedChannels:different?.channelcount};
   }});
   const timeline = tsTimeline(muxer);
+  let consumed = 0, segment = 0, previousTicks = 0;
   muxer.on('data',event => {
     if (event.data?.length) emitted = true;
-    if (!audioOnly) events.push(event);
+    if (!audioOnly || (finalPartDuration > 0 && segment >= ends.length-2)) events.push(event);
   });
   const reader = file.stream().getReader();
-  let consumed = 0, segment = 0;
   try {
     for (;;) {
       signal.throwIfAborted();
@@ -179,7 +182,18 @@ async function* tsSegments(file, ends, duration, signal, audioOnly = false) {
         const part = (segment+1)+'/'+ends.length+' 区間目';
         muxer.flush();
         if (!emitted) throw new Mp4MergeError(part + 'から映像も音声も読み取れませんでした。');
-        const clock = timeline.advance(part,audio);
+        const final = segment === ends.length-1;
+        if (finalPartDuration > 0 && segment === ends.length-2) previousTicks = precedingFrameDuration(events);
+        if (final && previousTicks) timeline.repairTail(events,previousTicks,finalPartDuration);
+        let clock;
+        try { clock = timeline.advance(part,audio); }
+        catch (error) {
+          if (final && error instanceof InvalidSegmentDuration) {
+            if (checkPrefix) timeline.verify(duration-finalPartDuration);
+            error.finalSegment = true;
+          }
+          throw error;
+        }
         yield {segment,part,events,audio,clock};
         events = [];
         emitted = false;
@@ -197,12 +211,38 @@ async function* tsSegments(file, ends, duration, signal, audioOnly = false) {
   }
 }
 
-async function writeTsMovie(file, ends, duration, writer, signal, progress, normalizer) {
+export async function prepareTsArchive(file, result, signal) {
+  const {ends,duration,finalPartDuration} = result;
+  if (ends.length < 2 || ends.at(-1) !== file.size || !(finalPartDuration > 0 && duration > finalPartDuration) || !Number.isFinite(duration)) return result;
+  async function check(input, bounds, checkPrefix) {
+    try {
+      for await (const _ of tsSegments(input,bounds,checkPrefix ? duration : 0,signal,{audioOnly:true,finalPartDuration,checkPrefix})) {
+        // Only timestamps are needed. The converter writes the destination once.
+      }
+      return 'valid';
+    } catch (error) {
+      signal.throwIfAborted();
+      // A decoder that cannot read this probe must still reach the normal
+      // export path, including the user's existing raw-TS fallback setting.
+      return error instanceof InvalidSegmentDuration && error.finalSegment ? 'invalid-tail' : 'unknown';
+    }
+  }
+  const from = ends.at(-3) || 0;
+  if (from && await check(file.slice(from),ends.slice(-2).map(end=>end-from),false) === 'valid') return result;
+  // A fragment viewed in isolation can lack decoder state from earlier parts.
+  // Confirm the error in the original stream and validate the retained tracks.
+  if (await check(file,ends,true) !== 'invalid-tail') return result;
+  return {...result,ends:ends.slice(0,-1),count:ends.length-1,bytes:ends.at(-2),storedBytes:file.size,
+    duration:duration-finalPartDuration,sourceDuration:duration,finalPartDuration:0,
+    omittedRanges:['末尾 '+ends.length+'/'+ends.length+' 区間目（配信上 '+Number(finalPartDuration.toFixed(3))+' 秒）']};
+}
+
+async function writeTsMovie(file, ends, duration, writer, signal, progress, normalizer, finalPartDuration) {
   const {probe} = globalThis.muxjs;
   let outputPosition = 0, indexPosition, groupLength, indexTrack, firstAudio;
   const indexed = typeof writer.seek === 'function', entries = [];
   const delays = new Map(), descriptions = new TsDescriptions(probe,indexed,ends.length,delays);
-  for await (const {segment,part,events,audio,clock} of tsSegments(file,ends,duration,signal)) {
+  for await (const {segment,part,events,audio,clock} of tsSegments(file,ends,duration,signal,{finalPartDuration})) {
     if (audio && !normalizer) {
       firstAudio ??= {rate:audio.rate,channels:audio.channels,profile:audio.profile};
       if (audio.varies || audio.rate !== firstAudio.rate || audio.channels !== firstAudio.channels || audio.profile !== firstAudio.profile) {
@@ -288,13 +328,13 @@ async function writeTsMovie(file, ends, duration, writer, signal, progress, norm
   }
 }
 
-export async function exportTsAsMp4(file, ends, duration, writer, signal, progress, mixedAudio = false) {
+export async function exportTsAsMp4(file, ends, duration, writer, signal, progress, mixedAudio = false, finalPartDuration = 0) {
   signal.throwIfAborted();
   if (!Array.isArray(ends) || !ends.length || ends.at(-1) !== file.size ||
       ends.some((end,i) => !Number.isSafeInteger(end) || end <= (i ? ends[i-1] : 0))) throw boundaryError();
   let reason = '', initialProgress = 0;
   if (!mixedAudio) {
-    try { return await writeTsMovie(file,ends,duration,writer,signal,value => { initialProgress = value; progress(value); }); }
+    try { return await writeTsMovie(file,ends,duration,writer,signal,value => { initialProgress = value; progress(value); },null,finalPartDuration); }
     catch (error) {
       if (!(error instanceof AudioFormatChange)) throw error;
       reason = error.message;
@@ -304,7 +344,7 @@ export async function exportTsAsMp4(file, ends, duration, writer, signal, progre
     throw new Mp4MergeError(reason + 'この環境ではAAC音声を一定の周波数に変換できません。');
   }
   const {NormalizedAac} = await import('./ts-audio.mjs');
-  const normalizer = new NormalizedAac(tsSegments(file,ends,duration,signal,true),signal);
+  const normalizer = new NormalizedAac(tsSegments(file,ends,duration,signal,{audioOnly:true,finalPartDuration}),signal);
   try {
     if (!mixedAudio) {
       // Old waiting jobs have no acquisition hint. Restart from their local TS without another network request.
@@ -312,6 +352,6 @@ export async function exportTsAsMp4(file, ends, duration, writer, signal, progre
       await writer.truncate(0);
       await writer.seek(0);
     }
-    return await writeTsMovie(file,ends,duration,writer,signal,value => progress(initialProgress+(1-initialProgress)*value),normalizer);
+    return await writeTsMovie(file,ends,duration,writer,signal,value => progress(initialProgress+(1-initialProgress)*value),normalizer,finalPartDuration);
   } finally { await normalizer.close(); }
 }

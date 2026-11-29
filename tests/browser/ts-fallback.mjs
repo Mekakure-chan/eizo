@@ -2,16 +2,17 @@ import assert from 'node:assert/strict';
 import { seedFolderSetting } from './folder-presets.mjs';
 import { checkChangedPlayback } from './mp4-playback.mjs';
 import { changedArchives } from '../ts-changes.mjs';
+import { tailArchives, testTail } from './ts-tail.mjs';
 
 const spaceCases = ['spacefolder','spacetemporary'];
-export const tsCases = ['tsstop','tsmanual','tsaskyes','tsaskno','tsauto','tsnative','tshealthy','shortplaylist',...spaceCases,...Object.keys(changedArchives)];
+export const tsCases = ['tsstop','tsmanual','tsaskyes','tsaskno','tsauto','tsnative','tshealthy','shortplaylist',...spaceCases,...Object.keys(changedArchives),...Object.keys(tailArchives)];
 const segmentReads = new Map();
 let partialPlaylistReads = 0;
 export const tsSegmentReads = mode => segmentReads.get(mode) || 0;
 
 export function serveTsFixture(res, pathname, video) {
   const leaf = pathname.split('/').at(-1);
-  const mode = pathname.split('/').at(-2), archive = changedArchives[mode === 'shortplaylist' ? 'tschange' : mode];
+  const mode = pathname.split('/').at(-2), archive = tailArchives[mode] || changedArchives[mode === 'shortplaylist' ? 'tschange' : mode];
   if (leaf === 'playlist.m3u8') {
     const extra = mode === 'tshealthy' || spaceCases.includes(mode) ? '' : '#EXTINF:1,\nempty.ts\n';
     const segments = archive ? archive.map((part,i) => '#EXTINF:'+part.duration+',\n'+i+'.ts\n').join('') : '#EXTINF:1.5,\nfirst.ts\n'+extra;
@@ -34,6 +35,7 @@ export function serveTsFixture(res, pathname, video) {
 }
 
 export async function testTsFallback({mode,context,base,top,worker,until,startFromToolbar,panelView,clickPanel,nextQueue,bytes,useChromeFilename,lastNative,downloadCount}) {
+  if (tailArchives[mode]) return testTail({mode,context,base,top,worker,until,startFromToolbar,reads:tsSegmentReads});
   const index = await context.newPage(), src = await context.newPage();
   const media = top+'/ts-fallback/'+mode+'/playlist.m3u8';
   const native = mode === 'tsnative', manual = mode === 'tsmanual' || native;

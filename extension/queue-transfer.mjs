@@ -5,7 +5,7 @@ import { queuePlayer } from './queue-player.mjs';
 import { requireOrigins } from './jobs.mjs';
 import { safeName, timeLabel, writeMediaBlocks } from './media.mjs';
 import { wholeBodyLength } from './http-complete.mjs';
-import { exportTsAsMp4 } from './mp4.mjs';
+import * as mp4 from './mp4.mjs';
 import { checkMp4FileDuration, checkTrackDuration } from './mp4-duration.mjs';
 import { Mp4MergeError } from './mp4-merge-compat.mjs';
 import { checkWholeHelper, downloadWhole, nativePermission } from './whole.mjs';
@@ -184,8 +184,9 @@ async function acquireHls(run, job, writer, signal, stop, report, fetchResource,
     } catch (error) { await audio.abort().catch(() => {}); throw error; }
   }
   const ends = [];
-  const update = (count, bytes, duration) => {
-    if (plan.extension === 'ts') ends.push(bytes);
+  let finalPartDuration;
+  const update = (count, bytes, duration, part) => {
+    if (plan.extension === 'ts') { ends.push(bytes); finalPartDuration = part?.duration; }
     report((plan.live ? timeLabel(duration) + ' · ' + count : count + ' / ' + plan.parts.length) + ' 区間 · ' + sizeLabel(bytes),
       plan.live ? null : count / plan.parts.length, plan.live ? { progressDetail: count + '区間' } : undefined);
   };
@@ -193,7 +194,7 @@ async function acquireHls(run, job, writer, signal, stop, report, fetchResource,
   if (plan.live) outcome = await writeLivePlan(plan, writer, signal, stop, authorize, update, fetchResource);
   else outcome = { bytes: await writePlan(plan, writer, signal, update, authorize, fetchResource, tracks?.video, previousFailure),
     duration: plan.duration, count: plan.parts.length };
-  return archiveResult({ ...outcome, kind: plan.extension === 'ts' ? 'ts' : 'file', extension: 'mp4', live:plan.live, ends,
+  return archiveResult({ ...outcome, kind: plan.extension === 'ts' ? 'ts' : 'file', extension: 'mp4', live:plan.live, ends,finalPartDuration,
     ...(plan.tsAudioHint?.mixed ? {mixedAudio:true} : {}) }, tracks);
 }
 
@@ -252,7 +253,11 @@ export async function acquireMedia(page, { signal, stop, report, recordFormat, s
         result.extension = await checkMatroskaFile(file,result.extension,result.duration,signal);
       }
       result.bytes = size;
+      if (result.kind === 'ts' && !result.live && skipGaps && mp4.prepareTsArchive) {
+        result = await mp4.prepareTsArchive(file,result,signal);
+      }
     }
+    signal.throwIfAborted();
     await putResult(run, result);
     signal.throwIfAborted();
     return { extension: result.extension, raw: result.kind === 'ts', bytes: result.bytes, duration: result.duration || 0,
@@ -274,9 +279,10 @@ export async function openExport(run, ext) {
       try { return await pair.writeTo(writer, signal, progress); } finally { pair.dispose(); }
     } };
   }
-  const file = await readFile(run, 'video', result.bytes);
+  const stored = await readFile(run, 'video', result.storedBytes ?? result.bytes);
+  const file = result.storedBytes === undefined ? stored : stored.slice(0,result.bytes);
   if (result.kind === 'ts' && ext === 'mp4') {
-    return { writeTo: (writer,signal,progress) => exportTsAsMp4(file,result.ends,result.duration,writer,signal,progress,result.mixedAudio) };
+    return { writeTo: (writer,signal,progress) => mp4.exportTsAsMp4(file,result.ends,result.duration,writer,signal,progress,result.mixedAudio,result.finalPartDuration) };
   }
   return { file, writeTo: (writer,signal,progress) => writeMediaBlocks(file,writer,signal,progress) };
 }

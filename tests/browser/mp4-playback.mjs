@@ -98,12 +98,9 @@ export async function testSavedPlayback(context, base) {
   } finally { await page.close(); }
 }
 
-export async function checkChangedPlayback(page,mode,bytes) {
-  const lateSound = mode.startsWith('tslate');
-  const blueFrame = mode === 'tslaterate' ? 2 : lateSound ? -1 : 1;
-  const points = mode === 'tslaterate' ? [.2,7.8,9.2] : lateSound ? [.2,7.8,8.7] : [.2,2.7,3.2];
+export async function decodeFrames(page,bytes,points,expectedDuration) {
   await page.bringToFront();
-  const frames = await page.evaluate(async ({bytes,points,expectedDuration}) => {
+  return page.evaluate(async ({bytes,points,expectedDuration}) => {
     const video = document.createElement('video');
     video.muted = true;
     document.body.append(video);
@@ -149,7 +146,14 @@ export async function checkChangedPlayback(page,mode,bytes) {
       }
       return result;
     } finally { video.removeAttribute('src'); video.load(); video.remove(); URL.revokeObjectURL(url); }
-  },{bytes,points,expectedDuration:mode === 'tslaterate' ? 9.5 : lateSound ? 9 : 3.5});
+  },{bytes,points,expectedDuration});
+}
+
+export async function checkChangedPlayback(page,mode,bytes) {
+  const lateSound = mode.startsWith('tslate');
+  const blueFrame = mode === 'tslaterate' ? 2 : lateSound ? -1 : 1;
+  const points = mode === 'tslaterate' ? [.2,7.8,9.2] : lateSound ? [.2,7.8,8.7] : [.2,2.7,3.2];
+  const frames = await decodeFrames(page,bytes,points,mode === 'tslaterate' ? 9.5 : lateSound ? 9 : 3.5);
   assert.deepEqual(frames.map(f=>f.slice(0,2)),points.map((_,i)=>i===blueFrame ? [64,48] : [32,32]));
   frames.forEach(([, ,r,g,b,a],i) => {
     const blue = i === blueFrame;

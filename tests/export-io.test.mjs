@@ -157,7 +157,7 @@ test('small AAC alignment offsets across an 18-minute TS do not count as a singl
   await exportTsAsMp4(file,boundaries,18*60,{write(){}},new AbortController().signal,()=>{});
 });
 
-async function indexedMovie(blocks, duration) {
+async function indexedMovie(blocks, duration, finalPartDuration) {
   const bytes = Buffer.alloc(blocks.reduce((count, block) => count + block.length, 65536));
   let pos = 0, size = 0;
   const writer = {
@@ -168,9 +168,48 @@ async function indexedMovie(blocks, duration) {
     }
   };
   let end = 0;
-  await exportTsAsMp4(new Blob(blocks),blocks.map(block => end += block.length),duration,writer,new AbortController().signal,()=>{});
+  await exportTsAsMp4(new Blob(blocks),blocks.map(block => end += block.length),duration,writer,new AbortController().signal,()=>{},false,finalPartDuration);
   return bytes.subarray(0,size);
 }
+
+test('a one-frame HLS ending retains the last picture and AAC samples with their original playback time',async () => {
+  // The last TS has one red H.264 frame at 10 fps and six AAC packets.
+  const tail = shiftTimestamps(await readFile(new URL('./fixtures/one-frame-tail.ts',import.meta.url)),135000);
+  const bytes = await indexedMovie([ts,tail],1.6,.1);
+  const input = new Input({formats:[MP4],source:new BlobSource(new Blob([bytes]))});
+  try {
+    for (const [kind,count] of [['video',16],['audio',77]]) {
+      const track = (await input.getTracks()).find(track=>track.type === kind), packets = [];
+      for await (const packet of new EncodedPacketSink(track).packets()) packets.push(packet);
+      assert.equal(packets.length,count);
+      if (kind === 'video') {
+        assert.equal(packets.at(-1).timestamp,1.5);
+        assert.equal(packets.at(-1).duration,.1);
+      }
+      assert.ok(Math.abs(packets.at(-1).timestamp+packets.at(-1).duration-1.6)<.03);
+    }
+  } finally { input.dispose(); }
+  await assert.rejects(indexedMovie([ts,tail],9,7.5),/終了時刻/,'one picture cannot stand in for 7.5 missing seconds');
+  await assert.rejects(indexedMovie([ts,tail,ts],3.1,.1),/2\/3 区間目/,'a faulty middle segment must not become the last frame');
+});
+
+test('segment 1773 keeps the final frame and indexes the full preceding programme',async () => {
+  const prefix = ts.subarray(0,ends[0]);
+  const parts = Array.from({length:1772},(_,i)=>shiftTimestamps(prefix,i*45000));
+  const tail = await readFile(new URL('./fixtures/one-frame-tail.ts',import.meta.url));
+  parts.push(shiftTimestamps(tail,1772*45000));
+  const bytes = await indexedMovie(parts,886.1,.1);
+  assert.equal(bytes.readUInt16BE(bytes.indexOf('sidx')+34),1773);
+  const input = new Input({formats:[MP4],source:new BlobSource(new Blob([bytes]))});
+  try {
+    const sink = new EncodedPacketSink(await input.getPrimaryVideoTrack());
+    let frames = 0, last;
+    for await (const packet of sink.packets()) { frames++; last=packet; }
+    assert.equal(frames,1772*5+1);
+    assert.equal(last.timestamp,886);
+    assert.equal(last.duration,.1);
+  } finally { input.dispose(); }
+});
 
 test('a seekable TS export puts an index before the payload with correct byte ranges and times', async () => {
   const bytes = await indexedMovie([ts.subarray(0,ends[0]),ts.subarray(ends[0],ends[1]),ts.subarray(ends[1])],1.5);

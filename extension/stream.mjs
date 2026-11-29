@@ -1,7 +1,8 @@
 import { openSourceChoices, openTransfer, readJob, requireOrigins } from './jobs.mjs';
 import { isSourceReadError, loadJobPlan, writeLivePlan, writePlan } from './hls.mjs';
 import { safeName, timeLabel, writeMediaBlocks } from './media.mjs';
-import { exportTsAsMp4 } from './mp4.mjs';
+import * as mp4 from './mp4.mjs';
+import { readGapPreference } from './queue.mjs';
 import { checkMp4FileDuration } from './mp4-duration.mjs';
 import { stageFile } from './staging.mjs';
 import { isStorageFull, saveSpaceWarning } from './storage-space.mjs';
@@ -59,7 +60,8 @@ function ready() {
   const counts = plan.audio ? '映像 ' + result.video.count + ' 区間 / 音声 ' + result.audio.count + ' 区間' : result.count + ' 区間';
   const detail = timeLabel(result.duration) + ' · ' + counts + ' · ' + (result.bytes / 1048576).toFixed(1) + ' MiB';
   $('info').textContent = [plan.resolution, audioLabel(), detail].filter(Boolean).join(' · ');
-  say(result.interruption ? 'ここまでの連続した区間を保存できます。 ' + result.interruption : '取得が完了しました。MP4を保存できます。', !!result.interruption);
+  if (result.omittedRanges?.length) say('最後の1区間を除いてMP4を保存できます。 ' + result.omittedRanges.join(' '));
+  else say(result.interruption ? 'ここまでの連続した区間を保存できます。 ' + result.interruption : '取得が完了しました。MP4を保存できます。', !!result.interruption);
 }
 
 async function acquire() {
@@ -84,7 +86,7 @@ async function acquire() {
     stage = await stageFile();
     writer = await stage.handle.createWritable();
     signal.throwIfAborted();
-    let outcome;
+    let outcome, finalPartDuration;
     if (plan.audio) {
       audioStage = await stageFile();
       audioWriter = await audioStage.handle.createWritable();
@@ -103,8 +105,9 @@ async function acquire() {
       actions('stop', 'cancel');
       progress();
       say('公開中の区間から取得を開始しています…');
-      outcome = await writeLivePlan(plan, writer, signal, stop.signal, requireOrigins, (count, bytes, seconds) => {
+      outcome = await writeLivePlan(plan, writer, signal, stop.signal, requireOrigins, (count, bytes, seconds, part) => {
         ends.push(bytes);
+        finalPartDuration = part?.duration;
         say('ライブ取得中 · ' + timeLabel(seconds) + ' · ' + count + ' 区間');
       }, fetchResource);
     } else {
@@ -115,6 +118,7 @@ async function acquire() {
         say('取得中 · ' + count + ' / ' + plan.parts.length + ' 区間');
       }, requireOrigins, fetchResource);
       outcome = { bytes, duration: plan.duration, count: ends.length };
+      finalPartDuration = plan.parts.at(-1)?.duration;
     }
     signal.throwIfAborted();
     actions('cancel');
@@ -129,6 +133,11 @@ async function acquire() {
       outcome.duration = pair.duration;
     } else if (!plan.live && plan.extension === 'mp4') {
       await checkMp4FileDuration(await stage.handle.getFile(), outcome.duration, signal, {hlsArchive:true});
+    } else if (plan.extension === 'ts') {
+      outcome = {...outcome,ends,finalPartDuration};
+      if (!plan.live && mp4.prepareTsArchive && await readGapPreference(chrome.extension.inIncognitoContext)) {
+        outcome = await mp4.prepareTsArchive(await stage.handle.getFile(),outcome,signal);
+      }
     }
     signal.throwIfAborted();
     result = outcome;
@@ -166,7 +175,9 @@ async function exportFile(ext) {
   actions('cancel');
   $('raw').hidden = true;
   try {
-    const output = await showSaveFilePicker({ suggestedName: safeName(job.label, ext),
+    const name = safeName(job.label, ext);
+    const suggestedName = result.omittedRanges?.length ? name.slice(0,-ext.length-1) + '（欠損あり）.' + ext : name;
+    const output = await showSaveFilePicker({ suggestedName,
       types: [{ description: ext.toUpperCase() + ' 動画', accept: { [ext === 'mp4' ? 'video/mp4' : 'video/mp2t']: ['.' + ext] } }] });
     say(saveWaitText);
     releaseSlot = await acquireSaveSlot(signal);
@@ -177,11 +188,12 @@ async function exportFile(ext) {
       say('映像と音声をMP4にまとめてストレージに保存しています。');
       result.duration = await pair.writeTo(writer, signal, progress);
     } else {
-      const file = await stage.handle.getFile();
-      if (file.size !== result.bytes) throw new Error('取得済みのファイルサイズが一致しません。');
+      const stored = await stage.handle.getFile();
+      if (stored.size !== (result.storedBytes ?? result.bytes)) throw new Error('取得済みのファイルサイズが一致しません。');
+      const file = result.storedBytes === undefined ? stored : stored.slice(0,result.bytes);
       if (plan.extension === 'ts' && ext === 'mp4') {
         say('映像と音声をMP4にまとめてストレージに保存しています。');
-        await exportTsAsMp4(file, ends, result.duration, writer, signal, progress, plan.tsAudioHint?.mixed);
+        await mp4.exportTsAsMp4(file, result.ends, result.duration, writer, signal, progress, plan.tsAudioHint?.mixed, result.finalPartDuration);
       } else {
         say(storageSaveText);
         await writeMediaBlocks(file, writer, signal, progress);
