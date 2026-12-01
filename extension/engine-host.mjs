@@ -310,7 +310,7 @@ async function checkUpdateRetries(foundFailure = false) {
 async function saveWaitingInScope(incognito, permissionOnly = false) {
   const waiting = (await allEntries(incognito)).filter(({state}) => state?.phase === 'ready' && state.tsFallback !== 'ask' && (!permissionOnly || state.folderPermission));
   if (await getSaveFolder(incognito ? 'private' : 'normal')) {
-    await Promise.all(waiting.map(({page}) => saveReadyToFolder(page.id,page.run,true)));
+    await Promise.all(waiting.map(({page,state}) => saveReadyToFolder(page.id,page.run,true,permissionOnly ? folderCheckFor(state) : undefined)));
   } else {
     for (const {page,state} of waiting) {
       if (!state.folderPermission) continue;
@@ -477,7 +477,7 @@ export function registerEngine() {
     if (sender.id !== chrome.runtime.id) return;
     let task;
     if (msg?.destination === 'hls-host' && sender.url === engineUrl) task = fromEngine(msg);
-    else if (msg?.op === 'save-ready-to-folder') task = managerSender(sender) ? saveWaitingInScope(sender.tab.incognito) : Promise.resolve(false);
+    else if (msg?.op === 'save-ready-to-folder') task = managerSender(sender) ? saveWaitingInScope(sender.tab.incognito,true) : Promise.resolve(false);
     else if (['source-action','engine-action','popup-resume','list-action'].includes(msg?.op)) task = action(msg,sender);
     else return;
     task.then(value => reply({ok:true,value}), error => reply({ok:false,error:error.message,flags:{origins:error.origins,permission:error.permission}}));

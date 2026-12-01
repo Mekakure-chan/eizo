@@ -5,7 +5,7 @@ const types = {
 export const recordMime = ext => types[ext]?.find(value => MediaRecorder.isTypeSupported(value));
 export const recordFormats = () => Object.keys(types).filter(recordMime);
 
-export async function recordVideo(job, extension, writer, signal, stop, report) {
+export async function recordVideo(job, extension, writer, signal, stop, report, onInterruption) {
   const mimeType = recordMime(extension);
   if (!mimeType) throw new Error('このブラウザーで利用できる録画形式を選んでください。');
   await chrome.scripting.executeScript({ target: { tabId: job.tabId, documentIds: [job.documentId] }, files: ['recorder.js'] });
@@ -25,7 +25,11 @@ export async function recordVideo(job, extension, writer, signal, stop, report) 
       port.onMessage.addListener(async msg => {
         try {
           if (msg.type === 'error') throw new Error(msg.text);
-          if (msg.type === 'end') { resolve(bytes); return; }
+          if (msg.type === 'end') {
+            if (msg.interruption) onInterruption?.(msg.interruption);
+            resolve(bytes);
+            return;
+          }
           if (msg.type === 'state') { report(msg.text, null); return; }
           if (msg.type !== 'data' || signal.aborted) return;
           const chunk = Uint8Array.from(atob(msg.b64), c => c.charCodeAt(0));

@@ -57,7 +57,7 @@
       if ((current || video.srcObject) && typeof video.captureStream === 'function' && video.videoWidth > 0) {
         const source = video.srcObject || current;
         let target = targets.ids.get(video);
-        if (target?.source !== source) {
+        if (target?.source !== source && !(source?.id && source.id === target?.source?.id)) {
           // Older scans stored only the ID. Keep it for a player already selected in this document.
           target = {id:typeof target === 'string' ? target : String(++targets.next),source};
           targets.ids.set(video,target);

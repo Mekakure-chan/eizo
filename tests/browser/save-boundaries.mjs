@@ -117,7 +117,7 @@ export async function testStaleCaptureActions({context,base,top,nextQueue}) {
   const list = await context.newPage();
   try {
     await list.goto(base+'/manager.html');
-    for (const action of ['cancel','retry']) {
+    for (const action of ['cancel','retry','grant']) {
       const sourceUrl = top+'/stale-capture/'+action, opening = nextQueue();
       const id = await list.evaluate(async url => {
         await (await import('./jobs.mjs')).openTransfer({kind:'record',id:'1',label:'capture',url,sourceUrl:url});
@@ -130,6 +130,7 @@ export async function testStaleCaptureActions({context,base,top,nextQueue}) {
         await list.evaluate(async ({id,name,action,bytes}) => {
           const key = 'download-state:'+id, {run} = (await chrome.storage.session.get(key))[key];
           if (action === 'retry') await chrome.storage.session.set({[key]:{run,phase:'failed',text:'test',progress:null}});
+          if (action === 'grant') await chrome.storage.session.set({[key]:{run,phase:'permission',text:'test',permission:{origins:['http://127.0.0.1/*']}}});
           const {spool,putResult} = await import('./queue-files.mjs');
           const writer = await (await spool(run,'video',true)).createWritable();
           await writer.write(new Uint8Array(bytes)); await writer.close();
@@ -142,8 +143,17 @@ export async function testStaleCaptureActions({context,base,top,nextQueue}) {
             });
           });
         },{id,name,action,bytes:[...webm]});
+        if (action === 'grant') await owner.evaluate(() => {
+          chrome.permissions.request = () => new Promise(resolve => { window.answerGrant = () => resolve(true); });
+          const button = document.querySelector('#grant'), handle = button.onclick;
+          button.onclick = event => { window.grantHandled = handle.call(button,event); };
+        });
         await owner.locator('#'+action).click();
-        await list.waitForFunction(async name => (await navigator.locks.query()).pending.some(lock => lock.name === name),name);
+        if (action === 'grant') {
+          await list.evaluate(async () => { publishRecording(); await otherQueue; });
+          await owner.locator('#phase[data-state="ready"]').waitFor();
+          await owner.evaluate(async () => { window.answerGrant(); await window.grantHandled; });
+        } else await list.waitForFunction(async name => (await navigator.locks.query()).pending.some(lock => lock.name === name),name);
         const state = await list.evaluate(async ({id,name}) => {
           publishRecording(); await otherQueue; await navigator.locks.request(name,() => {});
           return (await chrome.storage.session.get('download-state:'+id))['download-state:'+id];

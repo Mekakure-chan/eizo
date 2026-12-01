@@ -221,10 +221,15 @@ export async function testListCapture({mode,context,base,top,worker,nextQueue,re
     const draw = () => { paint.fillStyle = frame++ % 2 ? 'navy' : 'gold'; paint.fillRect(0,0,128,96); };
     draw(); setInterval(draw,50);
     video.srcObject = canvas.captureStream(15); await video.play();
-    if (paused) {
-      video.pause();
-      window.replaceCaptureSource = async () => { video.srcObject = canvas.captureStream(15); await video.play(); };
-    }
+    window.originalCaptureStream = video.srcObject;
+    window.replaceCaptureSource = async () => {
+      const next = document.createElement('canvas'); next.width = 64; next.height = 48;
+      const paint = next.getContext('2d'); paint.fillStyle = 'red';
+      const draw = () => paint.fillRect(0,0,next.width,next.height);
+      draw(); setInterval(draw,50);
+      video.srcObject = next.captureStream(15); await video.play();
+    };
+    if (paused) video.pause();
   },paused);
   const tabId = await worker.evaluate(async url => (await chrome.tabs.query({url}))[0].id,src.url());
   const gettingOwner = nextQueue();
@@ -235,6 +240,8 @@ export async function testListCapture({mode,context,base,top,worker,nextQueue,re
   await row.getByRole('combobox',{name:'録画形式'}).selectOption('webm');
   if (mode === 'capturebefore') {
     await src.evaluate(() => replaceCaptureSource());
+  }
+  if (mode === 'capturebefore' || mode === 'captureresume') {
     await worker.evaluate(tabId => chrome.scripting.executeScript({target:{tabId},files:['scan.js']}),tabId);
   }
   if (switching) {
@@ -260,12 +267,49 @@ export async function testListCapture({mode,context,base,top,worker,nextQueue,re
     await src.evaluate(() => document.querySelector('video').play());
   }
   assert.ok(await button(row,'元タブを閉じる').isDisabled());
-  await owner.locator('#status').filter({hasText:'MiB'}).waitFor();
-  await button(row,'録画を停止').click(); await phase(row,'ready');
+  await src.bringToFront();
+  await owner.waitForFunction(() => document.querySelector('#phase').dataset.state !== 'recording' ||
+    document.querySelector('#status').textContent.includes('MiB'));
+  assert.match(await owner.locator('#status').innerText(),/MiB/);
+  if (mode === 'captureswitch' || mode === 'captureresume') {
+    await src.evaluate(() => document.querySelector('video').pause());
+    await owner.locator('#status').filter({hasText:'一時停止中'}).waitFor();
+    if (mode === 'captureswitch') {
+      await src.evaluate(() => replaceCaptureSource());
+      await phase(row,'ready');
+      assert.match(await owner.locator('#status').textContent(),/一時停止中に元の動画が切り替わった/);
+    } else {
+      await src.evaluate(() => document.querySelector('video').play());
+      await owner.locator('#status').filter({hasText:'MiB'}).waitFor();
+    }
+  }
+  if (mode !== 'captureswitch') { await button(row,'録画を停止').click(); await phase(row,'ready'); }
   await button(row,'保存').click(); await phase(row,'saved');
+  if (mode === 'captureswitch') assert.match(await row.locator('.phase').innerText(),/保存済み（一部）/);
   const {item,content} = await readDownload();
   assert.equal(item.mime,'video/webm'); assert.ok(item.filename.endsWith('.webm'));
   assert.deepEqual(content.subarray(0,4),Buffer.from([0x1a,0x45,0xdf,0xa3]));
+  assert.equal(await src.evaluate(() => originalCaptureStream.getVideoTracks()[0].readyState),'live','ending a capture leaves the source stream running');
+  if (mode === 'captureswitch') {
+    const dimensions = await src.evaluate(async data => {
+      const player = document.createElement('video');
+      const url = URL.createObjectURL(new Blob([Uint8Array.from(data)],{type:'video/webm'}));
+      try {
+        player.muted = true; player.src = url; document.body.append(player);
+        const frames = new Set();
+        const frame = () => { frames.add(player.videoWidth+'x'+player.videoHeight); player.requestVideoFrameCallback(frame); };
+        player.requestVideoFrameCallback(frame);
+        const ended = new Promise((resolve,reject) => {
+          const timer = setTimeout(() => reject(new Error('partial WebM playback timed out')),10000);
+          player.onended = () => { clearTimeout(timer); resolve(); };
+          player.onerror = () => { clearTimeout(timer); reject(new Error('partial WebM playback failed')); };
+        });
+        await player.play(); await ended;
+        return [...frames];
+      } finally { player.remove(); URL.revokeObjectURL(url); }
+    },[...content]);
+    assert.deepEqual(dimensions,['128x96'],'only original video frames were saved');
+  }
   await owner.close(); await src.close(); if (!chooser.isClosed()) await chooser.close(); await index.close();
   console.log('list selected WebM, started and stopped a real silent capture, and saved a WebM file');
 }

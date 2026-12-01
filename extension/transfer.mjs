@@ -91,11 +91,11 @@ async function prepare() {
   }
 }
 
-async function record(writer, signal) {
+async function record(writer, signal, onInterruption) {
   recordStop = new AbortController();
   actions('stop', 'show', 'cancel');
   try {
-    return await recordVideo(job, $('record-format').value, writer, signal, recordStop.signal, text => say(text));
+    return await recordVideo(job, $('record-format').value, writer, signal, recordStop.signal, text => say(text), onInterruption);
   } finally { recordStop = null; }
 }
 
@@ -133,7 +133,7 @@ async function save() {
         say(text + (Number.isFinite(percent) ? ' · ' + Math.floor(percent) + '%' : '…'));
       });
     } else if (isRecord) {
-      await record(writer, signal);
+      await record(writer, signal, reason => { interruption = reason; });
     } else if (plan.live) {
       liveStop = new AbortController();
       actions('stop', 'cancel');

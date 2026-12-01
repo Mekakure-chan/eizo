@@ -223,8 +223,8 @@ export async function acquireMedia(page, { signal, stop, report, recordFormat, s
     }
     else if (job.kind === 'file') result = await direct(job, writer, signal, report, authorize);
     else if (job.kind === 'record') {
-      const bytes = await recordVideo(job, recordFormat, writer, signal, stop, report);
-      result = { extension: recordFormat, bytes };
+      result = { extension: recordFormat };
+      result.bytes = await recordVideo(job, recordFormat, writer, signal, stop, report, reason => { result.interruption = reason; });
     } else {
       const duration = await downloadWhole(job, writer, signal, ({ stage, percent }) => {
         const text = stage === 'write' ? '一時領域に書き込み中' : stage === 'verify' ? '映像と音声を確認中' : '配信元から取得中';

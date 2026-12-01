@@ -214,9 +214,14 @@ async function refresh(currentChanged = true, changedRows = null) {
   if (ownerRun === current.run) return;
   ownerRun = current.run;
   $('notice').hidden = true;
-  const nativeGranted = state.phase === 'permission' && current.job.kind === 'whole' &&
-    state.permission?.permissions?.includes('nativeMessaging') && await chrome.permissions.contains(state.permission);
-  if (state.phase === 'queued' || nativeGranted) { void acquire().catch(notice); return; }
+  const page = current, previous = state;
+  const nativeGranted = previous.phase === 'permission' && page.job.kind === 'whole' &&
+    previous.permission?.permissions?.includes('nativeMessaging') && await chrome.permissions.contains(previous.permission);
+  if (current.run !== page.run || current.owner !== tab.id || state.phase !== previous.phase) return;
+  if (previous.phase === 'queued' || nativeGranted) {
+    void acquireInTab(page,previous,$('format').value).catch(notice);
+    return;
+  }
   if (detachedState(state)) {
     const {run,phase} = state;
     await navigator.locks.request(runLock(run), {ifAvailable:true}, async lock => {
@@ -328,11 +333,7 @@ async function listAction(action, entry, format) {
 
 async function save(raw) {
   if (operation || state?.phase !== 'ready' || current.owner !== tab.id) return;
-  if (preferredFolder) {
-    const reauthorizing = state.folderPermission, tsDecision = state.tsFallback === 'ask';
-    await authorizeFolder();
-    return reauthorizing && !raw && !tsDecision ? saveWaiting() : engineAction('save-folder',raw,tsDecision);
-  }
+  if (preferredFolder) return listAction(raw ? 'raw' : 'save',{page:current,state});
   // Finish the TS conversion before asking for a filename, so a failed MP4 never opens a save dialog.
   if (current.runner === 'engine' || state.output?.raw) return engineAction('save', raw);
   const page = current, ready = {...state,spaceBlocked:false};
@@ -401,17 +402,7 @@ $('retry').onclick = () => {
     void acquire().catch(notice);
   }
 };
-$('grant').onclick = async () => {
-  const { permission } = state;
-  try {
-    if (!permission || !await chrome.permissions.request(permission)) {
-      notice(new Error('読み取りは許可されませんでした。許可すると取得を開始できます。')); return;
-    }
-    // A page opened before the first nativeMessaging grant may lack its runtime methods.
-    if (permission.permissions?.includes('nativeMessaging')) location.reload();
-    else await acquire();
-  } catch (error) { notice(error); }
-};
+$('grant').onclick = () => listAction('grant',{page:current,state},$('format').value).catch(notice);
 $('cancel').onclick = () => {
   if (state.phase === 'saving' && state.saveStage === 'committing') return;
   if (current.runner === 'engine' || state.backgroundSave) { void engineAction('cancel').catch(notice); return; }

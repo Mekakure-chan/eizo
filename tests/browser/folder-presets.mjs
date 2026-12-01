@@ -56,6 +56,69 @@ export async function testLostFolderReply({context,base}) {
   } finally { await list.close(); }
 }
 
+export async function testFolderPermissionScope({context,base,top,worker,nextQueue,until,bytes}) {
+  await worker.evaluate(seedFolderSetting,{name:'許可範囲テスト'});
+  const list = await context.newPage(), queues = [];
+  const entry = id => list.evaluate(async id => (await (await import('./queue.mjs')).readEntry(id)).state,id);
+  async function open(label) {
+    const opening = nextQueue();
+    await list.evaluate(async ({top,label}) => {
+      await (await import('./jobs.mjs')).openTransfer({kind:'file',label,extension:'mp4',url:top+'/clip.mp4',sourceUrl:top+'/'+label});
+    },{top,label});
+    const tab = await opening;
+    queues.push(tab);
+    return {tab,id:new URL(tab.url()).searchParams.get('q')};
+  }
+  try {
+    await list.goto(base+'/manager.html');
+    await list.evaluate(() => new Promise(held => {
+      void navigator.locks.request('embedded-video-saver/export/0',() => new Promise(release => {window.freeWriter=release;held();}));
+    }));
+    const canceled = await open('scope-canceled');
+    await canceled.tab.locator('#phase[data-state="saveQueued"]').waitFor();
+    await canceled.tab.locator('#cancel').click();
+    await until(async () => /キャンセル/.test((await entry(canceled.id)).text),'canceled file retained');
+    await list.evaluate(() => { localStorage.setItem('fixture-folder-prompt','1'); freeWriter(); });
+    const first = await open('scope-selected'), second = await open('scope-other');
+    await until(async () => (await entry(first.id)).folderPermission && (await entry(second.id)).folderPermission,'both jobs waiting for permission');
+    await first.tab.evaluate(() => {
+      const request = FileSystemDirectoryHandle.prototype.requestPermission;
+      FileSystemDirectoryHandle.prototype.requestPermission = function(...args) {
+        localStorage.removeItem('fixture-folder-prompt'); return request.apply(this,args);
+      };
+    });
+    await first.tab.locator('#save').click();
+    await until(async () => (await entry(first.id)).phase === 'saved','selected job saved');
+    assert.equal((await entry(second.id)).phase,'ready','a single save applies to its own video');
+    assert.equal((await entry(canceled.id)).phase,'ready','a canceled save cannot restart on a different video');
+    await list.evaluate(() => localStorage.setItem('fixture-folder-prompt','1'));
+    await list.reload();
+    await list.locator('#grant-folder').waitFor();
+    await list.evaluate(() => localStorage.removeItem('fixture-folder-prompt'));
+    await list.locator('#grant-folder').click();
+    await until(async () => (await entry(second.id)).phase === 'saved','folder grant resumes the permission-blocked job');
+    assert.equal((await entry(canceled.id)).phase,'ready');
+    const files = await list.evaluate(async () => {
+      const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('許可範囲テスト'), result = {};
+      for await (const file of dir.values()) if (file.name.startsWith('scope-')) result[file.name] = [...new Uint8Array(await (await file.getFile()).arrayBuffer())];
+      return result;
+    });
+    assert.deepEqual(files,{'scope-selected.mp4':[...bytes],'scope-other.mp4':[...bytes]});
+    await canceled.tab.locator('#save').click();
+    await until(async () => (await entry(canceled.id)).phase === 'saved','canceled file can still be saved explicitly');
+    const recovered = await list.evaluate(async () => {
+      const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('許可範囲テスト');
+      const file = await (await dir.getFileHandle('scope-canceled.mp4')).getFile();
+      return [...new Uint8Array(await file.arrayBuffer())];
+    });
+    assert.deepEqual(recovered,[...bytes]);
+  } finally {
+    await list.evaluate(() => { window.freeWriter?.();localStorage.removeItem('fixture-folder-prompt'); });
+    for (const tab of queues) if (!tab.isClosed()) await tab.close();
+    await list.close();
+  }
+}
+
 export async function testFolderPresets({context, base, top, worker, bytes, screenshots}) {
   await worker.evaluate(seedFolderSetting, {name:'旧保存先'});
   await worker.evaluate(seedFolderSetting, {scope:'private', name:'別の閲覧枠'});

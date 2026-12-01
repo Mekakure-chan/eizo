@@ -14,7 +14,7 @@ import { testRetryRecovery } from './retry-recovery.mjs';
 import { gapPreferenceKey } from '../../extension/queue.mjs';
 import { holdTestExports, testSaveLimit } from './save-limit.mjs';
 import { loseFinishedReply, lostReplyCases, serveDirectBody, testDirectBodies, testFinishedReply, testPickerCancel, testStaleCaptureActions } from './save-boundaries.mjs';
-import { seedFolderSetting, testFolderPresets, testLostFolderReply } from './folder-presets.mjs';
+import { seedFolderSetting, testFolderPermissionScope, testFolderPresets, testLostFolderReply } from './folder-presets.mjs';
 import { testBrowserCompletionRecovery, testCleanupRetry, testQueuedRecovery, testRunningProbe, testSlowPanel, testStartDelivery } from './save-recovery.mjs';
 import { testDirectInline, testDirectPermission, testListCapture, testListFiles, testListFilters, testListLive, testListOwner, testProgressUpdates } from './list-actions.mjs';
 import { createServer } from 'node:http';
@@ -69,7 +69,7 @@ FileSystemFileHandle.prototype.createWritable=function(...args) {
   if(this.name.endsWith('.mp4') && localStorage.getItem('fixture-fail-next')) {localStorage.removeItem('fixture-fail-next');throw Error('テスト用の書き込み失敗');}return writable.apply(this,args);};
 const query=FileSystemDirectoryHandle.prototype.queryPermission;
 FileSystemDirectoryHandle.prototype.queryPermission=function(...args) {
-  if(this.name==='許可テスト' && localStorage.getItem('fixture-folder-prompt')) return Promise.resolve('prompt');
+  if(['許可テスト','許可範囲テスト'].includes(this.name) && localStorage.getItem('fixture-folder-prompt')) return Promise.resolve('prompt');
   return query.apply(this,args);
 };
 chrome.runtime.onMessage.addListener((m,s,reply)=>{if(m?.destination==='hls-engine' && m.action==='start') window.partialVideoWritten=window.partialAudioWritten=false;
@@ -451,7 +451,7 @@ try {
       }
       const query = FileSystemDirectoryHandle.prototype.queryPermission;
       FileSystemDirectoryHandle.prototype.queryPermission = function(...args) {
-        if (this.name === '許可テスト' && localStorage.getItem('fixture-folder-prompt')) return Promise.resolve('prompt');
+        if (['許可テスト','許可範囲テスト'].includes(this.name) && localStorage.getItem('fixture-folder-prompt')) return Promise.resolve('prompt');
         return query.apply(this,args);
       };
       const originalWrite = FileSystemWritableFileStream.prototype.write;
@@ -485,7 +485,7 @@ try {
   });
   const downloadCount = () => worker.evaluate(async () => (await chrome.downloads.search({})).length);
   const cases = process.env.HLS_TEST_CASES?.split(',') || ['playback','moduleupdate','updateretry','retryengine','retrychoice','retrysavehandoff','retryadmission','retrycancelsave','listprogress','listfilters','directinline','directpermission','slowpanel','cleanupretry','queuerecovery','fragmentcheck','segment403','gapauto637','missingtrack','shortsound',...qualityModes,...damagedModes,'listlive','listfiles','listowner','listnative','listcapture','savelimit','wildcard','exact','private','framed','framedlegacy','parallel','latefolder','repeatname','nativefilename','observedfilename','cancelpicker','singlelive','partialicon','framedoff','topplayer','livestopinline','off','denied','frameddenied','ownerclosed','manual','live','publicframed', ...midTransfer,'preset','fileintegrity','nativefirst','folderpresets',
-    'detectroute','stalechoice','queueleave','queueclose','queuereload','readyroute','folderreply',...lostReplyCases,'pickerabort','stalecontrols','directbody','emptysource','capturebefore','capturewaiting','captureresume',...tsCases,...tsRecoveryCases,'audioratechecks','probebegin','probefetch','probequeue','probecommit','probeorphan','browsercompletion','startunsent','startack','startunavailable','panelconnection','panelreload'];
+    'detectroute','stalechoice','queueleave','queueclose','queuereload','readyroute','folderreply','folderpermissionscope',...lostReplyCases,'pickerabort','stalecontrols','directbody','emptysource','capturebefore','capturewaiting','captureresume','captureswitch',...tsCases,...tsRecoveryCases,'audioratechecks','probebegin','probefetch','probequeue','probecommit','probeorphan','browsercompletion','startunsent','startack','startunavailable','panelconnection','panelreload'];
   for (const mode of cases) {
     if (mode === 'playback') { await testSavedPlayback(context,base); continue; }
     if (mode === 'audioratechecks') { await testAudioRate(context,base); continue; }
@@ -592,6 +592,10 @@ try {
       try {
         await testAutoGap637({context,worker,top,cdn,base,startFromToolbar,requests,managerCount:() => createdManagers});
       } finally { await worker.evaluate(() => chrome.storage.local.remove('hls-skip-gaps:normal')); }
+      continue;
+    }
+    if (mode === 'folderpermissionscope') {
+      await testFolderPermissionScope({context,base,top,worker,nextQueue,until,bytes:Buffer.concat([source.video.init,source.video.media])});
       continue;
     }
     if (mode === 'folderpresets') {
@@ -866,7 +870,7 @@ try {
         repair:() => { repairDirectFile = true; },managerCount:() => createdManagers,bytes:Buffer.concat([source.video.init,source.video.media])});
       continue;
     }
-    if (['listcapture','capturebefore','capturewaiting','captureresume'].includes(mode)) {
+    if (['listcapture','capturebefore','capturewaiting','captureresume','captureswitch'].includes(mode)) {
       await testListCapture({mode,context,base,top,worker,nextQueue,readDownload:async () => {
         const [item] = await worker.evaluate(() => chrome.downloads.search({orderBy:['-startTime'],limit:1}));
         assert.equal(item.state,'complete'); assert.equal(path.dirname(item.filename).toLowerCase(),downloads.toLowerCase());
