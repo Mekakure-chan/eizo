@@ -19,11 +19,22 @@ function videoSampleTable(events) {
   return table;
 }
 
-export function precedingFrameDuration(events) {
+export function precedingCadence(events) {
   const table = videoSampleTable(events);
-  if (!table || table.getUint32(4) < 2) return 0;
-  const last = table.getUint32(table.byteLength-16), previous = table.getUint32(table.byteLength-32);
-  return previous > 0 && Math.abs(last-previous) <= 1 ? last : 0;
+  if (!table || table.getUint32(4) < 2) return;
+  const durationAt = n => table.getUint32(table.byteLength-n*16);
+  const ticks = durationAt(2);
+  // mux.js may fill the final sample with the preceding duration. Only
+  // differences between separate frame timestamps are independent evidence.
+  if (!ticks || Math.abs(durationAt(1)-ticks) > 1) return;
+  const measuredTwice = table.getUint32(4) >= 3 && Math.abs(durationAt(3)-ticks) <= 1;
+  return {ticks,measuredTwice};
+}
+
+// Queues opened in 1.6.31 request just the independently confirmed duration.
+export function precedingFrameDuration(events) {
+  const cadence = precedingCadence(events);
+  return cadence?.measuredTwice ? cadence.ticks : 0;
 }
 
 export function repairFinalFrame(timing, events, previousTicks, advertisedSeconds) {

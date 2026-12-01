@@ -5,7 +5,7 @@ export function incompletePart() {
 }
 
 // Check top-level box boundaries as bytes arrive. Only the current header is buffered.
-export function mp4BoxReader(format) {
+export function mp4BoxReader(format, label = 'MP4') {
   const header = new Uint8Array(16);
   const view = new DataView(header.buffer);
   const wholeFile = format === 'file';
@@ -41,7 +41,7 @@ export function mp4BoxReader(format) {
           size = Infinity;
         }
         if (size !== Infinity && (!Number.isSafeInteger(size) || size < headerSize)) {
-          throw Object.assign(new Error('MP4の区間データに不正なボックス長があります。'), {invalidMedia:true});
+          throw Object.assign(new Error(label + 'の内部データに不正な長さ情報があります。'), {invalidMedia:true});
         }
         if (type === 'moov') hasMovie = true;
         if (type === 'moof') {
@@ -57,7 +57,7 @@ export function mp4BoxReader(format) {
     finish() {
       const truncated = filled || (remaining && remaining !== Infinity);
       if (wholeFile) {
-        if (truncated || !hasMovie || !hasData) throw new Error('MP4の内部データが不足しているため、保存できません。');
+        if (truncated || !hasMovie || !hasData) throw new Error(label + 'の内部データが不足しているため、保存できません。');
       } else if (truncated || (format === 'init' ? !hasMovie : !hasFragment || needsData)) throw incompletePart();
       return openEndedAt;
     }

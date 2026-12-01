@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
 import test from 'node:test';
 import { changedArchives, shiftTimestamps } from './ts-changes.mjs';
-import { exportTsAsMp4 } from '../extension/mp4.mjs';
+import { exportTsAsMp4, prepareTsArchive } from '../extension/mp4.mjs';
 import { checkMp4FileDuration } from '../extension/mp4-duration.mjs';
 import { prepareGappedMp4 } from '../extension/gapped-mp4.mjs';
 import { preparePair } from '../extension/paired-mp4.mjs';
@@ -211,6 +211,34 @@ test('segment 1773 keeps the final frame and indexes the full preceding programm
   } finally { input.dispose(); }
 });
 
+test('a copied sample duration cannot establish the frame rate at a variable-rate ending',async () => {
+  const previous = new Uint8Array(ts);
+  const videoStarts = [];
+  for (let i=0; i<previous.length; i+=188) {
+    if ((previous[i+1]&64) && ((previous[i+1]&31)*256+previous[i+2]) === 256) videoStarts.push(i);
+  }
+  assert.equal(videoStarts.length,15);
+  // DTS 1.2, 1.3, 1.35, then the final picture at 1.5. The source has only
+  // one measured 0.05-second interval; mux.js repeats it in the sample table.
+  const at = videoStarts.at(-1);
+  previous.set(shiftTimestamps(previous.subarray(at,at+188),-4500),at);
+  const frame = await mp4Fixture('one-frame-tail.ts');
+  const last = shiftTimestamps(frame,135000), file = new Blob([previous,last]);
+  await assert.rejects(indexedMovie([previous,last],1.55,.05),/終了時刻/);
+  const plan = await prepareTsArchive(file,{bytes:file.size,ends:[previous.length,file.size],duration:1.55,finalPartDuration:.05},new AbortController().signal);
+  assert.deepEqual(plan.ends,[previous.length]);
+  // Two pictures in the previous segment still provide two independent
+  // intervals when the first timestamp of the next segment confirms the second.
+  const silent = await mp4Fixture('video-only.ts');
+  const bytes = await indexedMovie([silent.subarray(0,1504),shiftTimestamps(silent.subarray(0,1316),18000)],.3,.1);
+  const input = new Input({formats:[MP4],source:new BlobSource(new Blob([bytes]))});
+  try {
+    const packet = await new EncodedPacketSink(await input.getPrimaryVideoTrack()).getPacket(Infinity);
+    assert.equal(packet.timestamp,.2);
+    assert.equal(packet.duration,.1);
+  } finally { input.dispose(); }
+});
+
 test('a seekable TS export puts an index before the payload with correct byte ranges and times', async () => {
   const bytes = await indexedMovie([ts.subarray(0,ends[0]),ts.subarray(ends[0],ends[1]),ts.subarray(ends[1])],1.5);
   const start = bytes.indexOf('sidx') - 4;
@@ -354,6 +382,21 @@ test('a direct MP4 can have a deliberately short soundtrack', async () => {
   const bytes = await mp4Fixture('short-muxed-audio.mp4');
   await checkMp4FileDuration(new Blob([bytes]),10,new AbortController().signal);
 });
+
+for (const scenario of ['direct','HLS archive']) {
+  test(scenario+' rejects a final MP4 sample described in the index but missing from the file',async () => {
+    const bytes = await mp4Fixture('muxed-fragments.mp4'), last = bytes.lastIndexOf('mdat')-4;
+    const options = {hlsArchive:scenario === 'HLS archive'}, signal = new AbortController().signal;
+    await checkMp4FileDuration(new Blob([bytes]),1.5,signal,options);
+    // The response and the one-byte mdat are both complete, but its sample data is missing.
+    const short = new Blob([bytes.subarray(0,last),Buffer.from('000000096d64617400','hex')]);
+    await assert.rejects(checkMp4FileDuration(short,1.5,signal,options),/末尾/);
+    if (!options.hlsArchive) await assert.rejects(checkMp4FileDuration(short,0,signal),/末尾/);
+    const cutAudio = Buffer.from(bytes.subarray(0,-1));
+    cutAudio.writeUInt32BE(bytes.readUInt32BE(last)-1,last);
+    await assert.rejects(checkMp4FileDuration(new Blob([cutAudio]),1.5,signal,options),/音声の末尾/);
+  });
+}
 
 test('a direct MP4 of unknown length needs a real audio or video sample', async () => {
   const signal = new AbortController().signal;

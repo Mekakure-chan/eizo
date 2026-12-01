@@ -2,6 +2,7 @@ import { openSourceChoices, openTransfer, readJob, requireOrigins } from './jobs
 import { isSourceReadError, loadJobPlan, writeLivePlan, writePlan } from './hls.mjs';
 import { safeName, timeLabel, writeMediaBlocks } from './media.mjs';
 import * as mp4 from './mp4.mjs';
+import { mediaForExport, originalTsOutput } from './ts-output.mjs';
 import { readGapPreference } from './queue.mjs';
 import { checkMp4FileDuration } from './mp4-duration.mjs';
 import { stageFile } from './staging.mjs';
@@ -175,8 +176,8 @@ async function exportFile(ext) {
   actions('cancel');
   $('raw').hidden = true;
   try {
-    const name = safeName(job.label, ext);
-    const suggestedName = result.omittedRanges?.length ? name.slice(0,-ext.length-1) + '（欠損あり）.' + ext : name;
+    const name = safeName(job.label, ext), metadata = ext === 'ts' ? originalTsOutput(result) : result;
+    const suggestedName = metadata.omittedRanges?.length ? name.slice(0,-ext.length-1) + '（欠損あり）.' + ext : name;
     const output = await showSaveFilePicker({ suggestedName,
       types: [{ description: ext.toUpperCase() + ' 動画', accept: { [ext === 'mp4' ? 'video/mp4' : 'video/mp2t']: ['.' + ext] } }] });
     say(saveWaitText);
@@ -190,7 +191,7 @@ async function exportFile(ext) {
     } else {
       const stored = await stage.handle.getFile();
       if (stored.size !== (result.storedBytes ?? result.bytes)) throw new Error('取得済みのファイルサイズが一致しません。');
-      const file = result.storedBytes === undefined ? stored : stored.slice(0,result.bytes);
+      const file = mediaForExport(stored,result,ext);
       if (plan.extension === 'ts' && ext === 'mp4') {
         say('映像と音声をMP4にまとめてストレージに保存しています。');
         await mp4.exportTsAsMp4(file, result.ends, result.duration, writer, signal, progress, plan.tsAudioHint?.mixed, result.finalPartDuration);
@@ -204,7 +205,7 @@ async function exportFile(ext) {
     say(commitStatus.text);
     await writer.close();
     writer = null;
-    say('保存しました。 ' + output.name + '（' + timeLabel(result.duration) + '）');
+    say('保存しました。 ' + output.name + (metadata.duration > 0 ? '（' + timeLabel(metadata.duration) + '）' : ''));
     result = null;
     actions('retry');
     await releaseStage();

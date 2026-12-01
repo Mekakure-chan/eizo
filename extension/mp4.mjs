@@ -3,7 +3,7 @@ import { TrackTime } from './mp4-track-time.mjs';
 import { Mp4MergeError } from './mp4-merge-error.mjs';
 import { TsDescriptions } from './mp4-descriptions.mjs';
 import { trackFragments } from './mp4-fragments.mjs';
-import { precedingFrameDuration, repairFinalFrame } from './ts-tail.mjs';
+import * as tail from './ts-tail.mjs';
 
 // Keep the public names used by already shipped queues.
 export { Mp4MergeError, classifyMergeError } from './mp4-merge-error.mjs';
@@ -39,7 +39,13 @@ function tsTimeline(muxer) {
     muxer.on(kind + 'SegmentTimingInfo', value => timing.set(kind, value));
   }
   return {
-    repairTail(events, previousTicks, seconds) { repairFinalFrame(timing.get('video'),events,previousTicks,seconds); },
+    repairTail(events, cadence, seconds) {
+      const video = timing.get('video'), previous = tracks.get('video');
+      if (!video || !previous || !cadence?.ticks) return;
+      // A short preceding segment can still be corroborated across its boundary.
+      if (!cadence.measuredTwice && Math.abs(video.start.dts+offset-previous.end) > 1) return;
+      tail.repairFinalFrame(video,events,cadence.ticks,seconds);
+    },
     advance(part, audio) {
       if (!timing.size) throw new Mp4MergeError(part + 'の再生時刻を読み取れませんでした。');
       const sound = timing.get('audio');
@@ -159,7 +165,7 @@ async function* tsSegments(file, ends, duration, signal, {audioOnly=false,finalP
       changedRate:different?.samplerate,changedChannels:different?.channelcount};
   }});
   const timeline = tsTimeline(muxer);
-  let consumed = 0, segment = 0, previousTicks = 0;
+  let consumed = 0, segment = 0, cadence;
   muxer.on('data',event => {
     if (event.data?.length) emitted = true;
     if (!audioOnly || (finalPartDuration > 0 && segment >= ends.length-2)) events.push(event);
@@ -183,8 +189,10 @@ async function* tsSegments(file, ends, duration, signal, {audioOnly=false,finalP
         muxer.flush();
         if (!emitted) throw new Mp4MergeError(part + 'から映像も音声も読み取れませんでした。');
         const final = segment === ends.length-1;
-        if (finalPartDuration > 0 && segment === ends.length-2) previousTicks = precedingFrameDuration(events);
-        if (final && previousTicks) timeline.repairTail(events,previousTicks,finalPartDuration);
+        if (finalPartDuration > 0 && segment === ends.length-2) {
+          cadence = tail.precedingCadence ? tail.precedingCadence(events) : {ticks:tail.precedingFrameDuration(events)};
+        }
+        if (final && cadence) timeline.repairTail(events,cadence,finalPartDuration);
         let clock;
         try { clock = timeline.advance(part,audio); }
         catch (error) {

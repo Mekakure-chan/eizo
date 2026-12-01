@@ -5,6 +5,7 @@ import { acquireSaveSlot, commitStatus, folderLabel, getFolderSettings, selected
 import { enginePlayer, host } from './engine-player.mjs';
 import { matchesFolderCheck } from './queue.mjs';
 import { saveSpaceWarning } from './storage-space.mjs';
+import { originalTsOutput } from './ts-output.mjs';
 
 const tasks = new Map();
 let idleTimer;
@@ -96,9 +97,9 @@ async function writeDestination(page, saving, ext, folder, signal, rpc, write) {
 async function save(page, ready, raw, folderOnly, tsMode, signal, rpc, write) {
   const sourceExtension = ready.output.extension;
   ready = {...ready,folderPermission:false,spaceBlocked:false,backgroundSave:false,saveStage:null,progressDetail:null,destinationName:null};
-  if (ready.output.raw && (raw || ready.tsFallback === 'ask')) {
-    ready.tsFallback = 'accepted';
-    ready.output = {...ready.output,extension:'ts'};
+  if (ready.output.raw && (raw || ready.tsFallback === 'ask' || ready.output.extension === 'ts')) {
+    if (raw || ready.tsFallback === 'ask') ready.tsFallback = 'accepted';
+    ready.output = originalTsOutput(ready.output);
   }
   const ext = ready.output.extension;
   let folder, releaseSlot, saved, phase = 'ready';
@@ -133,7 +134,7 @@ async function save(page, ready, raw, folderOnly, tsMode, signal, rpc, write) {
         await settleTsFailure(page.run,ready,reason,tsMode,next => write(next,phase));
         return;
       }
-      ready = {...ready,tsFallback:'auto',output:{...ready.output,extension:'ts'}};
+      ready = {...ready,tsFallback:'auto',output:originalTsOutput(ready.output)};
       const rawSave = {...writing,tsFallback:'auto',output:ready.output,text:'取得済みの動画を元のTS形式で保存しています。'};
       if (!await write(rawSave,phase,ext)) return;
       saved = await writeDestination(page,rawSave,'ts',folder,signal,rpc,write);

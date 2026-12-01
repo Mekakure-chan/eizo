@@ -6,6 +6,7 @@ import { requireOrigins } from './jobs.mjs';
 import { safeName, timeLabel, writeMediaBlocks } from './media.mjs';
 import { wholeBodyLength } from './http-complete.mjs';
 import * as mp4 from './mp4.mjs';
+import { mediaForExport, originalTsOutput } from './ts-output.mjs';
 import { checkMp4FileDuration, checkTrackDuration } from './mp4-duration.mjs';
 import { Mp4MergeError } from './mp4-merge-compat.mjs';
 import { checkWholeHelper, downloadWhole, nativePermission } from './whole.mjs';
@@ -20,7 +21,8 @@ export function exportName(page, output, ext) {
   return output.interruption ? name.slice(0, -(ext.length + 1)) + '（一部）.' + ext : name;
 }
 
-const mimeExtensions = { 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/ogg': 'ogv', 'video/quicktime': 'mov',
+const mp4Family = new Set(['mp4','m4v','mov','3gp']);
+const mimeExtensions = { 'video/mp4': 'mp4', 'video/x-m4v': 'm4v', 'video/webm': 'webm', 'video/ogg': 'ogv', 'video/quicktime': 'mov',
   'video/x-matroska': 'mkv', 'video/x-msvideo': 'avi', 'video/mpeg': 'mpeg', 'video/3gpp': '3gp', 'video/x-m4v': 'm4v' };
 
 export function exportMime(ext) {
@@ -48,7 +50,7 @@ export function tsConversionFailure(output, ext, error) {
 
 export async function settleTsFailure(run, ready, reason, mode, writeState) {
   if (mode === 'ask') {
-    await writeState({...ready,phase:'ready',tsFallback:'ask',output:{...ready.output,extension:'ts'},
+    await writeState({...ready,phase:'ready',tsFallback:'ask',output:originalTsOutput(ready.output),
       text:'MP4の保存に失敗しました。' + reason + ' 元のTSを保存しますか？',progress:null});
   } else if (await writeState({phase:'mergeFailed',tsFallback:'stop',text:reason,progress:null})) {
     await dropFiles(run).catch(() => {});
@@ -67,7 +69,7 @@ async function direct(job, writer, signal, report, authorize) {
     }
     const length = wholeBodyLength(response,() => new Error('配信元から動画の一部しか返らず、ファイル全体を確認できませんでした。'));
     const extension = Object.hasOwn(mimeExtensions,type) ? mimeExtensions[type] : job.extension || 'bin';
-    const boxes = extension === 'mp4' ? mp4BoxReader('file') : null;
+    const boxes = mp4Family.has(extension) ? mp4BoxReader('file',extension.toUpperCase()) : null;
     const reader = response.body.getReader();
     let bytes = 0;
     try {
@@ -247,8 +249,8 @@ export async function acquireMedia(page, { signal, stop, report, recordFormat, s
     } else {
       const file = await handle.getFile(), size = file.size;
       if (!size || (result.bytes !== undefined && result.bytes !== size)) throw new Error('取得した動画データが不完全です。');
-      if (!result.live && (result.kind === 'file' || job.kind === 'file') && result.extension === 'mp4') {
-        await checkMp4FileDuration(file, result.duration, signal, {hlsArchive:job.kind === 'hls'});
+      if (!result.live && (result.kind === 'file' || job.kind === 'file') && mp4Family.has(result.extension)) {
+        await checkMp4FileDuration(file, result.duration, signal, {hlsArchive:job.kind === 'hls',container:result.extension});
       } else if (job.kind === 'file' && ['webm','mkv'].includes(result.extension)) {
         result.extension = await checkMatroskaFile(file,result.extension,result.duration,signal);
       }
@@ -262,7 +264,8 @@ export async function acquireMedia(page, { signal, stop, report, recordFormat, s
     signal.throwIfAborted();
     return { extension: result.extension, raw: result.kind === 'ts', bytes: result.bytes, duration: result.duration || 0,
       interruption: result.interruption || '', sourceReadError: !!result.sourceReadError,
-      ...(result.omittedRanges ? {omittedRanges:result.omittedRanges, sourceDuration:result.sourceDuration} : {}) };
+      ...(result.omittedRanges ? {omittedRanges:result.omittedRanges, sourceDuration:result.sourceDuration} : {}),
+      ...(result.storedBytes !== undefined ? {storedBytes:result.storedBytes} : {}) };
   } catch (error) {
     await writer.abort().catch(() => {});
     // A short direct file failed acquisition. There was no MP4 merge to retry.
@@ -280,7 +283,7 @@ export async function openExport(run, ext) {
     } };
   }
   const stored = await readFile(run, 'video', result.storedBytes ?? result.bytes);
-  const file = result.storedBytes === undefined ? stored : stored.slice(0,result.bytes);
+  const file = mediaForExport(stored,result,ext);
   if (result.kind === 'ts' && ext === 'mp4') {
     return { writeTo: (writer,signal,progress) => mp4.exportTsAsMp4(file,result.ends,result.duration,writer,signal,progress,result.mixedAudio,result.finalPartDuration) };
   }
