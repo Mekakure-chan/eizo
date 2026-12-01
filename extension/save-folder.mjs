@@ -1,3 +1,5 @@
+import { numberedName } from './file-name.mjs';
+
 export const maxSaveFolders = 3;
 
 // Keep each scope's selection and its directory handles in one IndexedDB record.
@@ -118,12 +120,9 @@ const nameLock = 'embedded-video-saver/destination-name';
 
 export function reserveDestination(directory, filename, signal) {
   return navigator.locks.request(nameLock, { signal }, async () => {
-    const dot = filename.lastIndexOf('.');
-    const stem = dot > 0 ? filename.slice(0, dot) : filename;
-    const ext = dot > 0 ? filename.slice(dot) : '';
     for (let n = 1; ; n++) {
       signal.throwIfAborted();
-      const name = n === 1 ? filename : stem + ' (' + n + ')' + ext;
+      const name = numberedName(filename,n);
       try { await directory.getFileHandle(name); }
       catch (error) {
         if (error.name === 'TypeMismatchError') continue; // This name is already a directory.

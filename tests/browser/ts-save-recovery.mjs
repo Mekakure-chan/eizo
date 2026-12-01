@@ -8,7 +8,7 @@ const automaticMessages = {
   tsautoack: ['saving','delivered','ts'],
   tsautorace: ['saving','delayed','ts']
 };
-export const tsRecoveryCases = ['tsaskunsent','tsdeclineunsent','tsdeclineack','tsrawretry','tsautoio','tsioerrorunsent',...Object.keys(automaticMessages)];
+export const tsRecoveryCases = ['tsaskunsent','tsdeclineunsent','tsdeclineack','tsrawretry','tsautoio','tsioerrorunsent','tsstalediscard','tsstalelist',...Object.keys(automaticMessages)];
 
 async function arm(list,id,phase,delivery,format = '') {
   await list.evaluate(({id,phase,delivery,format}) => {
@@ -47,6 +47,38 @@ async function destination(list, folder) {
   },folder);
 }
 
+async function delayDiscard(list, queue, id, run, until, fromList) {
+  const name = await list.evaluate(async run => {
+    const name = (await import('./queue-files.mjs')).runLock(run);
+    await new Promise(held => {
+      void navigator.locks.request(name, () => new Promise(release => {
+        window.releaseDiscard = release; held();
+      }));
+    });
+    return name;
+  },run);
+  try {
+    const tab = fromList ? list : queue;
+    tab.once('dialog',dialog => dialog.accept());
+    const button = fromList ? list.locator('#list li[data-id="'+id+'"] [data-action="discard"]') : queue.locator('#discard');
+    await button.click();
+    await until(() => list.evaluate(async name => (await navigator.locks.query()).pending.some(lock => lock.name === name),name),'discard waiting for the previous export');
+    await list.evaluate(async ({id,run}) => {
+      const {readEntry,writeState} = await import('./queue.mjs');
+      const {settleTsFailure} = await import('./queue-transfer.mjs');
+      const {state} = await readEntry(id);
+      if (!await writeState(id,run,{...state,phase:'saving'},'ready')) throw Error('export did not start');
+      await settleTsFailure(run,state,'テスト用の変換エラー。','ask',next => writeState(id,run,next,'saving'));
+    },{id,run});
+  } finally {
+    await list.evaluate(async name => { window.releaseDiscard(); await navigator.locks.request(name,() => {}); },name);
+  }
+  const state = await list.evaluate(async id => (await (await import('./queue.mjs')).readEntry(id)).state,id);
+  assert.equal(state.phase,'ready','an earlier discard must not delete bytes offered for TS recovery');
+  assert.equal(state.tsFallback,'ask');
+  assert.ok(await hasSpool(list,run));
+}
+
 export async function testTsSaveRecovery({mode,context,base,top,worker,nextQueue,until,allowSave,bytes}) {
   const list = await context.newPage(), title = 'parallel-export-'+mode, folder = 'TS-recovery-'+mode;
   const url = top+'/ts-fallback/'+mode+'/playlist.m3u8';
@@ -65,6 +97,10 @@ export async function testTsSaveRecovery({mode,context,base,top,worker,nextQueue
     const state = () => list.evaluate(async id => (await (await import('./queue.mjs')).readEntry(id)).state,id);
     const {run} = await state(), reads = tsSegmentReads(mode);
     assert.ok(reads >= 2);
+    if (mode.startsWith('tsstale')) {
+      await until(async () => !(await state()).folderSavePending,'initial folder lookup to finish');
+      await delayDiscard(list,queue,id,run,until,mode === 'tsstalelist');
+    }
     if (decline || mode === 'tsaskunsent') {
       if (!decline) await arm(list,id,'ready','unsent');
       await queue.locator('#save').click();

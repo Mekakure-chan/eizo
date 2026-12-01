@@ -1,11 +1,15 @@
 import { saveSpaceWarning } from './storage-space.mjs';
+import { savedInterruption } from './saved-state.mjs';
 
 export class Mp4MergeError extends Error {
   name = 'Mp4MergeError';
 }
 
 // A failed attempt from an older extension can still be visible in a newly opened queue.
-export function mp4StatusText({phase,text,spaceBlocked}) {
+export function mp4StatusText(state) {
+  const {phase,text,spaceBlocked} = state;
+  const interruption = savedInterruption(state);
+  if (interruption) return [text,interruption].filter(Boolean).join(' ');
   if (phase === 'ready' && !spaceBlocked) {
     const warning = saveSpaceWarning(text);
     if (warning) return warning;

@@ -1,5 +1,6 @@
 import { element } from './media.mjs';
 import { mp4StatusText } from './mp4-merge-error.mjs';
+import { savedInterruption } from './saved-state.mjs';
 import { hasSaveSpaceWarning } from './storage-space.mjs';
 import { needsSourceTab, omissionText, phaseLabel, sourceDocument } from './queue.mjs';
 import { recordFormats } from './recording.mjs';
@@ -136,6 +137,8 @@ export function createQueueList(list, {link, meter, act}) {
       phase === 'ready' && (permission || spaceBlocked || state.tsFallback || state.output?.interruption || /失敗|保存できません|キャンセル|中断/.test(state.text));
     let note = explain ? mp4StatusText(state) : '';
     if (!note && state.destinationName && ['saveQueued','saving','saved'].includes(phase)) note = '保存先 · ' + state.destinationName;
+    const interruption = savedInterruption(state);
+    if (interruption) note = [note,interruption].filter(Boolean).join('　');
     if (!note && state.workerTab != null) note = 'この取得を再開した一覧タブを開いたままにしてください。';
     const actions = actionsFor(page,state,folder);
     if (close) {

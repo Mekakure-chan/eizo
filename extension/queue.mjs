@@ -1,6 +1,7 @@
 import { httpUrl, timeLabel } from './media.mjs';
 import { blocksUpdateRetry, isAcquisitionUpdateFailure } from './update-retry.mjs';
 import { hasSaveSpaceWarning } from './storage-space.mjs';
+import { savedInterruption } from './saved-state.mjs';
 
 export const pagePrefix = 'download-page:';
 export const statusPrefix = 'download-state:';
@@ -36,6 +37,7 @@ export const phaseNames = {
 };
 export function phaseLabel(state) {
   if (hasSaveSpaceWarning(state)) return '空き容量不足で保存できません';
+  if (savedInterruption(state)) return state.tsFallback ? '保存済み（TS・一部）' : '保存済み（一部）';
   if (state.tsFallback) {
     if (state.phase === 'mergeFailed') return '保存に失敗しました';
     if (state.phase === 'ready') return state.tsFallback === 'ask' ? 'TS保存の確認待ち' : 'TSの保存待ち';
@@ -173,7 +175,10 @@ export async function writeState(id, run, next, expectedPhase) {
 
 export function matchesFolderCheck(state, check) {
   // Older queue tabs publish the completion message without the pending flag.
-  return state?.phase === 'ready' && (!check || (!!state.folderSavePending === !!check.folderSavePending && state.text === check.text));
+  return state?.phase === 'ready' && (!check || (
+    !!state.folderSavePending === !!check.folderSavePending && state.text === check.text &&
+    (!check.extension || state.output?.extension === check.extension) &&
+    (check.tsDecision === undefined || (state.tsFallback === 'ask') === check.tsDecision)));
 }
 
 export function finishFolderCheck(id, run, checked, text) {

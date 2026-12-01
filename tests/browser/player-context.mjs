@@ -1085,10 +1085,17 @@ try {
     if (mode === 'singlelive' || mode === 'partialicon') {
       release();
       await original.waitForFunction(() => document.title.includes('DL中 1区間'));
+      const index = await context.newPage();
+      await index.goto(base+'/manager.html');
+      const id = await index.evaluate(async url => (await import('./queue.mjs')).pageId(url),original.url());
+      const row = index.locator('#list li[data-id="'+id+'"]');
+      let interruption;
       if (mode === 'partialicon') {
         ended.add(mode);
         await original.waitForFunction(() => document.title.startsWith('一部取得・保存待ち'));
         await expectTabIcon(tabId,'waiting');
+        interruption = await index.evaluate(async id => (await (await import('./queue.mjs')).readEntry(id)).state.output.interruption,id);
+        assert.ok(interruption);
       } else {
         await clickPanel(original,tabId,'取得を停止');
         await original.waitForFunction(() => document.title.startsWith('保存待ち'));
@@ -1096,7 +1103,11 @@ try {
       await clickPanel(original,tabId,'保存');
       await original.waitForFunction(() => !document.querySelector('[data-embedded-video-download]'));
       await writeFile(path.join(scratch,mode+'.mp4'),await lastNative());
-      assert.equal(createdManagers,before); await original.close();
+      await index.reload();
+      await row.locator('.phase[data-state="saved"]').waitFor();
+      assert.equal(await row.locator('.phase').textContent(),interruption ? '保存済み（一部）' : '保存済み');
+      if (interruption) assert.ok((await row.locator('.row-note').textContent()).includes(interruption),'the reopened list keeps the interruption reason');
+      assert.equal(createdManagers,before); await index.close(); await original.close();
       console.log(mode,'saved available live segments from source'); continue;
     }
     if (['framed','framedlegacy','cancelpicker'].includes(mode)) {

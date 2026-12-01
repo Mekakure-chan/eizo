@@ -1,6 +1,7 @@
 import { openSourceChoices, openTransfer, readJob, requireOrigins } from './jobs.mjs';
 import { isSourceReadError, loadJobPlan, writeLivePlan, writePlan } from './hls.mjs';
-import { safeName, timeLabel, writeMediaBlocks } from './media.mjs';
+import { timeLabel, writeMediaBlocks } from './media.mjs';
+import { safeName } from './file-name.mjs';
 import * as mp4 from './mp4.mjs';
 import { mediaForExport, originalTsOutput } from './ts-output.mjs';
 import { readGapPreference } from './queue.mjs';
@@ -176,8 +177,8 @@ async function exportFile(ext) {
   actions('cancel');
   $('raw').hidden = true;
   try {
-    const name = safeName(job.label, ext), metadata = ext === 'ts' ? originalTsOutput(result) : result;
-    const suggestedName = metadata.omittedRanges?.length ? name.slice(0,-ext.length-1) + '（欠損あり）.' + ext : name;
+    const metadata = ext === 'ts' ? originalTsOutput(result) : result;
+    const suggestedName = safeName(job.label,ext,metadata);
     const output = await showSaveFilePicker({ suggestedName,
       types: [{ description: ext.toUpperCase() + ' 動画', accept: { [ext === 'mp4' ? 'video/mp4' : 'video/mp2t']: ['.' + ext] } }] });
     say(saveWaitText);

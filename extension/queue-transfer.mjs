@@ -1,9 +1,11 @@
 import { loadJobPlan, writeLivePlan, writePlan } from './hls.mjs';
 import { mp4BoxReader } from './mp4-boxes.mjs';
+import { matroskaFileReader } from './matroska-size.mjs';
 import { capturePair } from './renditions.mjs';
 import { queuePlayer } from './queue-player.mjs';
 import { requireOrigins } from './jobs.mjs';
-import { safeName, timeLabel, writeMediaBlocks } from './media.mjs';
+import { timeLabel, writeMediaBlocks } from './media.mjs';
+import { safeName } from './file-name.mjs';
 import { wholeBodyLength } from './http-complete.mjs';
 import * as mp4 from './mp4.mjs';
 import { mediaForExport, originalTsOutput } from './ts-output.mjs';
@@ -16,9 +18,7 @@ import { dropFiles, getResult, missingSpool, putResult, spool } from './queue-fi
 export const sizeLabel = bytes => bytes < 1048576 ? Math.ceil(bytes / 1024) + ' KiB' : (bytes / 1048576).toFixed(1) + ' MiB';
 export function exportName(page, output, ext) {
   const sourceTitle = !page.manual && page.job.kind === 'hls' && page.job.sourceTitle;
-  const name = safeName(sourceTitle || page.job.label || page.title, ext);
-  if (output.omittedRanges?.length) return name.slice(0, -(ext.length + 1)) + '（欠損あり）.' + ext;
-  return output.interruption ? name.slice(0, -(ext.length + 1)) + '（一部）.' + ext : name;
+  return safeName(sourceTitle || page.job.label || page.title,ext,output);
 }
 
 const mp4Family = new Set(['mp4','m4v','mov','3gp']);
@@ -69,7 +69,9 @@ async function direct(job, writer, signal, report, authorize) {
     }
     const length = wholeBodyLength(response,() => new Error('配信元から動画の一部しか返らず、ファイル全体を確認できませんでした。'));
     const extension = Object.hasOwn(mimeExtensions,type) ? mimeExtensions[type] : job.extension || 'bin';
-    const boxes = mp4Family.has(extension) ? mp4BoxReader('file',extension.toUpperCase()) : null;
+    let structure;
+    if (mp4Family.has(extension)) structure = mp4BoxReader('file',extension.toUpperCase());
+    if (extension === 'webm' || extension === 'mkv') structure = matroskaFileReader(extension === 'webm' ? 'WebM' : 'MKV');
     const reader = response.body.getReader();
     let bytes = 0;
     try {
@@ -77,7 +79,7 @@ async function direct(job, writer, signal, report, authorize) {
         signal.throwIfAborted();
         const { done, value } = await reader.read();
         if (done) break;
-        boxes?.push(value,bytes);
+        structure?.push(value,bytes);
         await writer.write(value);
         bytes += value.byteLength;
         const received = sizeLabel(bytes);
@@ -86,7 +88,7 @@ async function direct(job, writer, signal, report, authorize) {
       }
     } finally { reader.releaseLock(); }
     if (!bytes || (length !== null && length !== bytes)) throw new Error('動画の受信が途中で終了しました。');
-    boxes?.finish();
+    structure?.finish();
     return { extension, bytes, duration: job.duration || 0 };
   } catch (error) { await response.body?.cancel().catch(() => {}); throw error; }
 }

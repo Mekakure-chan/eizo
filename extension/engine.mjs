@@ -5,6 +5,7 @@ import { acquireSaveSlot, commitStatus, folderLabel, getFolderSettings, selected
 import { enginePlayer, host } from './engine-player.mjs';
 import { matchesFolderCheck } from './queue.mjs';
 import { saveSpaceWarning } from './storage-space.mjs';
+import { savedDetails } from './saved-state.mjs';
 import { originalTsOutput } from './ts-output.mjs';
 
 const tasks = new Map();
@@ -78,11 +79,10 @@ async function writeDestination(page, saving, ext, folder, signal, rpc, write) {
     }
     const savedName = reserved?.name || '動画';
     reserved = null;
-    return {run:page.run,phase:'saved',text:savedName + ' を保存しました。',progress:null,
-      ...(saving.tsFallback ? {tsFallback:saving.tsFallback} : {}),
+    return {run:page.run,phase:'saved',text:savedName + ' を保存しました。',progress:null,...savedDetails(saving),
       ...(saving.output.omittedRanges ? {omittedRanges:saving.output.omittedRanges,
-        sourceDuration:saving.output.sourceDuration, duration:saving.output.duration} : {}),
-      closeViewer:folder ? page.owner : null, destinationName:saving.destinationName};
+        sourceDuration:saving.output.sourceDuration,duration:saving.output.duration} : {}),
+      closeViewer:folder ? page.owner : null};
   } catch (error) {
     const warning = saveSpaceWarning(error, target, saving.destinationName);
     if (warning) throw new SaveSpaceError(warning, {cause:error});
@@ -169,7 +169,7 @@ async function publishCompletion(rpc, request) {
     } catch (error) { lastError = error; }
     const current = await rpc('state');
     if (current.phase === state.phase && (!expectedExtension ||
-        (current.output?.extension === state.output.extension && current.backgroundSave === state.backgroundSave))) return true;
+        (current.output?.extension === state.output?.extension && current.backgroundSave === state.backgroundSave))) return true;
     // Only a completed acquisition can have moved on to the next save before its reply arrived.
     if (acquired && ['saveQueued','saving','saved'].includes(current.phase)) return true;
     if (current.phase !== expectedPhase || (expectedExtension && current.output?.extension !== expectedExtension)) return false;
@@ -203,7 +203,7 @@ async function perform({page,action,raw,folderCheck,tsMode}, controller, stop) {
       const ready = await rpc('state');
       if (!matchesFolderCheck(ready,folderCheck)) return;
       if (action === 'discard') {
-        if (await write({phase:'canceled',text:'取得済みの動画を破棄しました。',progress:null},'ready')) await dropFiles(page.run);
+        if (await write({phase:'canceled',text:'取得済みの動画を破棄しました。',progress:null},'ready',ready.output?.extension)) await dropFiles(page.run);
       } else await save(page,ready,raw,action === 'save-folder',tsMode,controller.signal,rpc,write);
     });
   } else if (action === 'cancel' && ['permission','reader','method'].includes(state.phase)) {
@@ -219,7 +219,8 @@ function start(request) {
   const active = tasks.get(page.run);
   if (active) {
     const differentSave = folderCheck && active.folderCheck && (folderCheck.text !== active.folderCheck.text ||
-      folderCheck.folderSavePending !== active.folderCheck.folderSavePending);
+      folderCheck.folderSavePending !== active.folderCheck.folderSavePending ||
+      folderCheck.extension !== active.folderCheck.extension || folderCheck.tsDecision !== active.folderCheck.tsDecision);
     if (action === 'stop') active.stop.abort();
     else if (action === 'cancel') active.controller.abort();
     else if (action !== active.action || differentSave) void active.done.then(() => start(request));

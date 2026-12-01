@@ -1,9 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { detachedState, handleQueueRequest, keepsPlace, pageId, phaseLabel, readEntry, recoverManagerState, tsFallbackKey, tsFallbackMode, writeRunState, writeState } from '../extension/queue.mjs';
+import { detachedState, handleQueueRequest, keepsPlace, matchesFolderCheck, pageId, phaseLabel, readEntry, recoverManagerState, tsFallbackKey, tsFallbackMode, writeRunState, writeState } from '../extension/queue.mjs';
 import { Mp4MergeError, mp4StatusText } from '../extension/mp4-merge-error.mjs';
 import { tsConversionFailure } from '../extension/queue-transfer.mjs';
 import { hasSaveSpaceWarning, saveSpaceWarning } from '../extension/storage-space.mjs';
+
+test('a waiting action follows its original format and TS decision even if the status text is identical', () => {
+  const ready = {phase:'ready',text:'動画を保存できます。',output:{extension:'mp4'}};
+  const check = {text:ready.text,extension:'mp4',tsDecision:false};
+  assert.ok(matchesFolderCheck(ready,check));
+  assert.ok(!matchesFolderCheck({...ready,output:{extension:'ts'}},check));
+  assert.ok(!matchesFolderCheck({...ready,tsFallback:'ask'},check));
+  assert.ok(matchesFolderCheck(ready,{text:ready.text}));
+});
 
 test('an earlier quota error in a waiting queue shows a Japanese storage warning and keeps its save action', () => {
   const state = {phase:'ready',text:'保存できませんでした。The operation failed because it would cause the application to exceed its storage quota.'};

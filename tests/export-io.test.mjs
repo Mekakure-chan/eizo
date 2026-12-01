@@ -5,11 +5,12 @@ import test from 'node:test';
 import { changedArchives, shiftTimestamps } from './ts-changes.mjs';
 import { exportTsAsMp4, prepareTsArchive } from '../extension/mp4.mjs';
 import { checkMp4FileDuration } from '../extension/mp4-duration.mjs';
+import { matroskaFileReader } from '../extension/matroska-size.mjs';
 import { prepareGappedMp4 } from '../extension/gapped-mp4.mjs';
 import { preparePair } from '../extension/paired-mp4.mjs';
-import { writeMediaBlocks } from '../extension/media.mjs';
-import { acquireMedia, exportMedia } from '../extension/queue-transfer.mjs';
-import { saveProgress } from '../extension/save-folder.mjs';
+import { safeName, writeMediaBlocks } from '../extension/media.mjs';
+import { acquireMedia, exportMedia, exportName } from '../extension/queue-transfer.mjs';
+import { reserveDestination, saveProgress } from '../extension/save-folder.mjs';
 import { BlobSource, EncodedPacketSink, Input, MP4 } from '../extension/vendor/mediabunny-1.66.2.mjs';
 
 const vendor = await readFile(new URL('../extension/vendor/mux-mp4.js',import.meta.url),'utf8');
@@ -17,6 +18,61 @@ globalThis.muxjs = runInNewContext(vendor + '\nglobalThis.muxjs;', {window:{},Ui
 // FFmpeg-generated H.264 and AAC, three half-second HLS segments.
 const ts = new Uint8Array(await readFile(new URL('./fixtures/three-segments.ts',import.meta.url)));
 const ends = [2632,4700,6768];
+test('Matroska boundary checks span network chunks and keep complete unknown-sized containers', async () => {
+  const bytes = await readFile(new URL('./fixtures/blue-frames.webm',import.meta.url));
+  const live = Buffer.from(bytes);
+  for (const tag of ['18538067','1f43b675']) {
+    const at = live.indexOf(Buffer.from(tag,'hex')) + 4;
+    assert.equal(live[at],4);
+    live.fill(255,at,at+6); live[at] = 7;
+  }
+  for (const source of [bytes,live]) {
+    for (const step of [1,7,29,512]) {
+      const validate = length => {
+        const reader = matroskaFileReader('WebM');
+        for (let i=0; i<length; i+=step) reader.push(source.subarray(i,Math.min(i+step,length)));
+        reader.finish();
+      };
+      validate(source.length);
+      assert.throws(() => validate(source.length-67),/末尾データが不足/);
+      assert.throws(() => validate(source.length-1),/末尾データが不足/);
+    }
+  }
+});
+
+test('long Unicode names fit the destination even with a partial marker and a duplicate number', async t => {
+  const title = '🎬'.repeat(64), page = {job:{kind:'hls',sourceTitle:title}};
+  const numberOfBytes = name => Buffer.byteLength(name,'utf8');
+  t.mock.method(navigator.locks,'request',async (_key,_options,work) => work());
+  assert.ok(numberOfBytes(safeName(title,'webm')) <= 255,'direct and capture save suggestions fit');
+  for (const [output,marker] of [[{},''],[{interruption:'配信終了'},'（一部）'],[{omittedRanges:['第2区間']},'（欠損あり）']]) {
+    const name = exportName(page,output,'mp4');
+    const occupied = new Set([name]);
+    const directory = {async getFileHandle(file,opts) {
+      assert.ok(numberOfBytes(file) <= 255,'every probe and creation fits in 255 UTF-8 bytes');
+      if (!occupied.has(file) && !opts?.create) throw new DOMException('missing','NotFoundError');
+      if (opts?.create) { assert.ok(!occupied.has(file)); occupied.add(file); }
+      return {name:file};
+    }};
+    const signal = new AbortController().signal;
+    assert.ok(name.endsWith(marker+'.mp4'));
+    for (let n=2; n<=12; n++) {
+      const copy = await reserveDestination(directory,name,signal);
+      assert.ok(copy.name.endsWith(marker+' ('+n+').mp4'));
+      assert.ok(/^(?:🎬)+$/u.test(copy.name.split(marker || ' (')[0]),'the title ends on a complete character');
+    }
+    assert.equal(occupied.size,12);
+  }
+  const literalName = '作品　 （一部）.mp4', seen = [];
+  const directory = {async getFileHandle(name,options) {
+    seen.push(name);
+    if (name === literalName || options?.create) return {name};
+    throw new DOMException('missing','NotFoundError');
+  }};
+  assert.equal((await reserveDestination(directory,literalName,new AbortController().signal)).name,'作品　 （一部） (2).mp4');
+  assert.deepEqual(seen,[literalName,'作品　 （一部） (2).mp4','作品　 （一部） (2).mp4']);
+});
+
 test('publishes a changing save percentage at most five times per second and reserves completion for the commit',()=>{
   let time=0;
   const seen=[],report=saveProgress(p=>seen.push(p),()=>time);

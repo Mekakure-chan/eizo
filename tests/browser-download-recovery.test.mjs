@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {recoverBackgroundRun} from '../extension/queue.mjs';
+import {phaseLabel, recoverBackgroundRun} from '../extension/queue.mjs';
+import {mp4StatusText} from '../extension/mp4-merge-error.mjs';
 
 async function recovery(t,item) {
   const id = 'a'.repeat(64), run = crypto.randomUUID();
@@ -36,6 +37,20 @@ test('losing a recovered completion write retains both the browser download ID a
   assert.equal(job.data[job.download],undefined);
   assert.deepEqual(job.removed,[job.run]);
   assert.equal(await job.recover(),false);
+});
+
+test('recovered and older history entries retain the partial live status and its reason', async t => {
+  const job = await recovery(t,{state:'complete'});
+  const interruption = '次のライブ区間を取得する前に配信が途切れました。';
+  job.data[job.status].output.interruption = interruption;
+  job.data[job.status].tsFallback = 'accepted';
+  assert.equal(await job.recover(),true);
+  const saved = job.data[job.status];
+  assert.equal(phaseLabel(saved),'保存済み（TS・一部）');
+  assert.ok(mp4StatusText(saved).includes(interruption));
+  const older = {phase:'saved',text:'動画を保存しました。',output:{interruption}};
+  assert.equal(phaseLabel(older),'保存済み（一部）');
+  assert.ok(mp4StatusText(older).includes(interruption));
 });
 
 test('recovering a browser download distinguishes disk full and keeps the acquired file for a save retry', async t => {

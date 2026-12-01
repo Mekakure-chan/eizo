@@ -170,6 +170,17 @@ function shortMovie(input) {
   return bytes;
 }
 
+function liveWebm(input) {
+  const bytes = Buffer.from(input);
+  // These fixtures use six-byte sizes for both the Segment and the Cluster.
+  for (const id of ['18538067','1f43b675']) {
+    const offset = bytes.indexOf(Buffer.from(id,'hex')) + 4;
+    assert.equal(bytes[offset],4);
+    bytes.fill(255,offset,offset+6); bytes[offset] = 7;
+  }
+  return bytes;
+}
+
 export function serveDirectBody(res, path, video) {
   const mode = path.split('/')[2];
   const samples = {
@@ -187,6 +198,10 @@ export function serveDirectBody(res, path, video) {
     goodMkv:['application/octet-stream',mkv],
     shortWebm:['video/webm',shortMovie(webm)],
     shortMkv:['video/x-matroska',shortMovie(mkv)],
+    cutWebm:['video/webm',webm.subarray(0,webm.length-67)],
+    cutMkv:['video/x-matroska',mkv.subarray(0,mkv.length-67)],
+    cutLiveWebm:['video/webm',liveWebm(webm).subarray(0,webm.length-67)],
+    liveWebm:['video/webm',liveWebm(webm)],
     webmAsMkv:['video/x-matroska',webm],
     mkvAsWebm:['video/webm',mkv],
     goodMov:['video/quicktime',mov],goodM4v:['video/x-m4v',Buffer.concat([video.init,video.media])],good3gp:['video/3gpp',threeGp],
@@ -204,6 +219,7 @@ export async function testDirectBodies({context,base,top,until,bytes}) {
     const phases = {};
     const extensions = {problem:'webm',wrongBody:'mp4',onlyInit:'mp4',cutPayload:'mp4',good:'mp4',shortMp4:'mp4',wrongSuffix:'webm',
       webmHtml:'webm',mkvJson:'mkv',webmNoFrames:'webm',goodWebm:'webm',goodMkv:'mkv',shortWebm:'webm',shortMkv:'mkv',webmAsMkv:'mkv',mkvAsWebm:'webm',
+      cutWebm:'webm',cutMkv:'mkv',cutLiveWebm:'webm',liveWebm:'webm',
       goodMov:'mov',goodM4v:'m4v',good3gp:'3gp',shortMov:'mov',shortM4v:'m4v',short3gp:'3gp',cutMov:'mov',m4vHtml:'m4v'};
     for (const [mode,ext] of Object.entries(extensions)) {
       const url = top+'/direct-body/'+mode+'/sample.'+ext;
@@ -217,7 +233,8 @@ export async function testDirectBodies({context,base,top,until,bytes}) {
         const state = await list.evaluate(async id => (await (await import('./queue.mjs')).readEntry(id)).state,id);
         return ['failed','mergeFailed','saved'].includes(phases[mode] = state?.phase);
       },'final state for '+mode);
-      if (mode.startsWith('short') || ['webmHtml','mkvJson','webmNoFrames','cutMov','m4vHtml'].includes(mode)) {
+      if (mode.startsWith('short') || ['webmHtml','mkvJson','webmNoFrames','cutWebm','cutMkv','cutLiveWebm','cutMov','m4vHtml'].includes(mode)) {
+        assert.equal(phases[mode],'failed',mode+' must not be saved');
         const failure = await list.evaluate(async id => {
           const {state} = await (await import('./queue.mjs')).readEntry(id);
           const root = await (await navigator.storage.getDirectory()).getDirectoryHandle('download-queue-v1');
@@ -225,7 +242,7 @@ export async function testDirectBodies({context,base,top,until,bytes}) {
           catch (error) { if (error.name !== 'NotFoundError') throw error; return {temporary:false,text:state.text}; }
         },id);
         const message = mode === 'cutMov' ? /MOV/ : mode === 'm4vHtml' ? /M4V/ :
-          mode.startsWith('short') ? /映像の長さが足りません.*1:00/ : /取得した.*(?:読み取れませんでした|データがありません)/;
+          mode.startsWith('short') ? /映像の長さが足りません.*1:00/ : /取得した.*(?:読み取れませんでした|データがありません|末尾データが不足)/;
         assert.match(failure.text,message);
         assert.equal(failure.temporary,false,'release the unusable response before reporting failure');
       }
@@ -238,10 +255,29 @@ export async function testDirectBodies({context,base,top,until,bytes}) {
     });
     assert.deepEqual(phases,{problem:'failed',wrongBody:'failed',onlyInit:'failed',cutPayload:'failed',good:'saved',shortMp4:'failed',wrongSuffix:'saved',
       webmHtml:'failed',mkvJson:'failed',webmNoFrames:'failed',goodWebm:'saved',goodMkv:'saved',shortWebm:'failed',shortMkv:'failed',webmAsMkv:'saved',mkvAsWebm:'saved',
+      cutWebm:'failed',cutMkv:'failed',cutLiveWebm:'failed',liveWebm:'saved',
       goodMov:'saved',goodM4v:'saved',good3gp:'saved',shortMov:'failed',shortM4v:'failed',short3gp:'failed',cutMov:'failed',m4vHtml:'failed'});
     assert.deepEqual(files,{'good.mp4':[...bytes],'wrongSuffix.mp4':[...bytes],
       'goodWebm.webm':[...webm],'goodMkv.mkv':[...mkv],'webmAsMkv.mkv':[...webm],'mkvAsWebm.mkv':[...mkv],
+      'liveWebm.webm':[...liveWebm(webm)],
       'goodMov.mov':[...mov],'goodM4v.m4v':[...bytes],'good3gp.3gp':[...threeGp]});
+    const title = '🎬'.repeat(64);
+    for (const copy of [1,2]) {
+      const url = top+'/direct-body/good/sample.mp4?copy='+copy;
+      const id = await list.evaluate(async ({url,title}) => {
+        await (await import('./jobs.mjs')).openTransfer({kind:'file',label:title,extension:'mp4',url,sourceUrl:url});
+        return (await import('./queue.mjs')).pageId(url);
+      },{url,title});
+      await list.locator('#list li[data-id="'+id+'"] .phase[data-state="saved"]').waitFor();
+    }
+    const copies = await list.evaluate(async () => {
+      const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('内容検査'), files = {};
+      for await (const file of dir.values()) {
+        if (file.name.startsWith('🎬')) files[file.name] = [...new Uint8Array(await (await file.getFile()).arrayBuffer())];
+      }
+      return files;
+    });
+    assert.deepEqual(copies,{['🎬'.repeat(62)+'.mp4']:[...bytes],['🎬'.repeat(61)+' (2).mp4']:[...bytes]});
     console.log('rejected non-video and incomplete HTTP 200 responses and saved complete direct files under the reported video format');
   } finally { await list.close(); }
 }

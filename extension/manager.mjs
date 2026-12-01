@@ -423,14 +423,7 @@ $('rescan').onclick = () => openSourceChoices(current.job, 'recover').catch(noti
 $('capture').onclick = () => openSourceChoices(current.job, 'capture').catch(notice);
 $('discard').onclick = async () => {
   if (operation || state.phase !== 'ready' || (state.tsFallback !== 'ask' && !confirm('取得済みの動画を破棄しますか？'))) return;
-  if (current.runner === 'engine' || state.tsFallback === 'ask') { await engineAction('discard').catch(notice); return; }
-  const run = current.run;
-  try {
-    await navigator.locks.request(runLock(run), async () => {
-      if (!(await writeState(id, run, { phase: 'canceled', text: '取得済みの動画を破棄しました。', progress: null }, 'ready'))) return;
-      await dropFiles(run);
-    });
-  } catch (error) { notice(error); }
+  await engineAction('discard').catch(notice);
 };
 
 for (const format of recordFormats()) $('format').add(new Option(format.toUpperCase(), format));

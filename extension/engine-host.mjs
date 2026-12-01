@@ -1,6 +1,7 @@
 import './serve-read.js';
 import { mp4StatusText } from './mp4-merge-error.mjs';
 import { hasSaveSpaceWarning, saveSpaceWarning } from './storage-space.mjs';
+import { savedDetails } from './saved-state.mjs';
 import { hostPattern, httpUrl } from './media.mjs';
 import { openSourceChoices, requireOrigins } from './jobs.mjs';
 import { dropFiles, runLock } from './queue-files.mjs';
@@ -166,7 +167,7 @@ async function recover(page, state) {
       const [item] = await chrome.downloads.search({id:download});
       if (item?.state === 'in_progress') return;
       if (item?.state === 'complete') {
-        return {run:page.run,phase:'saved',text:'動画を保存しました。',progress:null,...(state.tsFallback ? {tsFallback:state.tsFallback} : {}),
+        return {run:page.run,phase:'saved',text:'動画を保存しました。',progress:null,...savedDetails(state),
           ...(state.output?.omittedRanges ? {output:state.output} : {})};
       }
       warning = saveSpaceWarning(item?.error,'destination');
@@ -199,7 +200,8 @@ async function entry(msg) {
 
 const folderChecks = new Map();
 const pendingFolderSave = state => state?.phase === 'ready' && !!state.folderSavePending;
-const folderCheckFor = state => ({text:state.text,folderSavePending:!!state.folderSavePending});
+const folderCheckFor = state => ({text:state.text,folderSavePending:!!state.folderSavePending,
+  extension:state.output?.extension,tsDecision:state.tsFallback === 'ask'});
 function saveReadyToFolder(id, run, selectionChanged = false, folderCheck) {
   const prior = folderChecks.get(run);
   if (prior && !selectionChanged) return prior;
@@ -436,7 +438,7 @@ async function action(msg, sender) {
     }
     return recoverBackgroundRun(page.id, page.run, page.incognito, inlineEngine);
   }
-  const folderCheck = declineTs || ['save','save-folder'].includes(msg.action) ? folderCheckFor(state) : undefined;
+  const folderCheck = ['save','save-folder','discard'].includes(msg.action) ? folderCheckFor(state) : undefined;
   return command(page,msg.action,!source && !!msg.raw,false,folderCheck);
 }
 
