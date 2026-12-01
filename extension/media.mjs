@@ -20,6 +20,8 @@ export function hostPattern(value) {
 }
 
 export function fullPlaylistUrl(href) {
+  const fragment = href.indexOf('#');
+  if (fragment >= 0) href = href.slice(0, fragment);
   const mark = href.indexOf('?');
   if (mark < 0) return href;
   const fields = href.slice(mark + 1).split('&');
@@ -58,6 +60,7 @@ export function videosFrom(items, pageTitle) {
   for (const item of items) {
     const url = httpUrl(item.url);
     if (!url) continue;
+    url.hash = '';
     const type = (item.type || '').split(';')[0].trim().toLowerCase();
     const leaf = pathName(url);
     if (type === 'application/dash+xml' || /\.mpd$/i.test(leaf)) {

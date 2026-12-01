@@ -74,3 +74,16 @@ test('ordinary master comments do not hide renditions, and a seek preview belong
   assert.equal(await group([master, movie]), master, 'comments before the rendition URI are ignored');
   assert.equal(await group([master, movie, base + 'unrelated.m3u8']), null);
 });
+
+test('a master with media fragments groups the observed picture, sound and seek playlist as one download', async () => {
+  const base = 'https://cdn.example/';
+  const master = base+'master.m3u8', video = base+'video.m3u8?token=a%2Bb&lang=ja', audio = base+'audio.m3u8';
+  const preview = base+'seek.m3u8';
+  const manifest = ['#EXTM3U','#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="g",URI="audio.m3u8#t=0"',
+    '#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=8000,URI="seek.m3u8#preview"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=50000,AUDIO="g"','video.m3u8?token=a%2Bb&lang=ja#t=0'].join('\n');
+  const read = async url => ({url,ok:true,status:200,body:new Response(url === master ? manifest :
+    '#EXTM3U\n#EXTINF:1,\na.ts\n#EXT-X-ENDLIST').body});
+  assert.equal(await commonMaster([video,master,audio,preview],async()=>{},read),master);
+  assert.equal(await commonMaster([master,video.replace('a%2Bb','other')],async()=>{},read),null);
+});

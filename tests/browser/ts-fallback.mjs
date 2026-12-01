@@ -5,14 +5,15 @@ import { changedArchives } from '../ts-changes.mjs';
 import { tailArchives, testTail } from './ts-tail.mjs';
 
 const spaceCases = ['spacefolder','spacetemporary'];
-export const tsCases = ['tsstop','tsmanual','tsaskyes','tsaskno','tsauto','tsnative','tshealthy','shortplaylist',...spaceCases,...Object.keys(changedArchives),...Object.keys(tailArchives)];
+export const tsCases = ['tsstop','tsmanual','tsaskyes','tsaskno','tsauto','tsnative','tshealthy','shortplaylist','shortpacket',...spaceCases,...Object.keys(changedArchives),...Object.keys(tailArchives)];
 const segmentReads = new Map();
 let partialPlaylistReads = 0;
 export const tsSegmentReads = mode => segmentReads.get(mode) || 0;
+const archiveFor = mode => ['shortplaylist','shortpacket'].includes(mode) ? 'tschange' : mode;
 
 export function serveTsFixture(res, pathname, video) {
   const leaf = pathname.split('/').at(-1);
-  const mode = pathname.split('/').at(-2), archive = tailArchives[mode] || changedArchives[mode === 'shortplaylist' ? 'tschange' : mode];
+  const mode = pathname.split('/').at(-2), archive = tailArchives[mode] || changedArchives[archiveFor(mode)];
   if (leaf === 'playlist.m3u8') {
     const extra = mode === 'tshealthy' || spaceCases.includes(mode) ? '' : '#EXTINF:1,\nempty.ts\n';
     const segments = archive ? archive.map((part,i) => '#EXTINF:'+part.duration+',\n'+i+'.ts\n').join('') : '#EXTINF:1.5,\nfirst.ts\n'+extra;
@@ -29,6 +30,10 @@ export function serveTsFixture(res, pathname, video) {
   const packet = Buffer.alloc(188,0xff);
   packet.set([0x47,0x1f,0xff,0x10]);
   const bytes = archive ? archive[parseInt(leaf,10)].data : leaf === 'first.ts' ? video : packet;
+  if (mode === 'shortpacket' && leaf === '5.ts' && tsSegmentReads(mode) === 6) {
+    res.writeHead(200,{'Content-Type':'video/mp2t','Cache-Control':'public, max-age=3600'}).end(bytes.subarray(0,53));
+    return;
+  }
   const headers = {'Content-Type':'video/mp2t','Content-Length':bytes.length};
   if (mode === 'shortplaylist') headers['Content-Range'] = `bytes 0-${bytes.length-1}/${bytes.length}`;
   res.writeHead(mode === 'shortplaylist' ? 206 : 200,headers).end(bytes);
@@ -40,7 +45,7 @@ export async function testTsFallback({mode,context,base,top,worker,until,startFr
   const media = top+'/ts-fallback/'+mode+'/playlist.m3u8';
   const native = mode === 'tsnative', manual = mode === 'tsmanual' || native;
   const space = spaceCases.includes(mode), temporary = mode === 'spacetemporary';
-  const archiveCase = mode === 'shortplaylist' ? 'tschange' : mode;
+  const archiveCase = archiveFor(mode);
   const changed = !!changedArchives[archiveCase], healthy = mode === 'tshealthy' || changed || space, folder = 'TS-'+mode;
   const policy = space || ['tsauto','tsnative','tshealthy'].includes(mode) ? 'auto' : mode.startsWith('tsask') ? 'ask' : 'stop';
   const downloaded = await downloadCount();
@@ -160,7 +165,7 @@ export async function testTsFallback({mode,context,base,top,worker,until,startFr
       if (healthy) assert.equal(Buffer.from(files[0][1]).subarray(4,8).toString(),'ftyp');
       else if (saved) assert.deepEqual(Buffer.from(files[0][1]),expected);
       if (changed) {
-        assert.equal(tsSegmentReads(mode),changedArchives[archiveCase].length,'one acquisition per segment');
+        assert.equal(tsSegmentReads(mode),changedArchives[archiveCase].length + (mode === 'shortpacket' ? 1 : 0),'only an incomplete response is retried');
         await checkChangedPlayback(index,archiveCase,files[0][1]);
       }
     }

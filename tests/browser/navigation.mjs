@@ -1,6 +1,64 @@
 import assert from 'node:assert/strict';
 import { openLegacyFile } from './list-actions.mjs';
 
+export async function testStaleSelection({context,base,top,worker,until}) {
+  const source = await context.newPage(), chooser = await context.newPage();
+  try {
+    await source.goto(top+'/file-watch?case=stalechoice');
+    const tabId = await worker.evaluate(async url => (await chrome.tabs.query({url}))[0].id,source.url());
+    const jobs = phase => chooser.evaluate(async ({tabId,phase}) => (await (await import('./queue.mjs')).allEntries(false))
+      .filter(entry => entry.page.job.tabId === tabId && (!phase || entry.state.phase === phase))
+      .map(entry => entry.page.sourceUrl),{tabId,phase});
+    const button = chooser.locator('#files button');
+    async function scan() {
+      await chooser.goto(base+'/popup.html?tab='+tabId);
+      await button.waitFor();
+    }
+    async function rejectOldChoice() {
+      await button.click();
+      await until(() => button.isEnabled(),'selection handled');
+      assert.deepEqual(await jobs(),[],'an outdated download choice must not create a queue entry');
+      assert.match(await chooser.locator('#status').innerText(),/切り替わ|再検出/);
+    }
+    await scan();
+    await source.evaluate(() => history.pushState(null,'','#episode-2'));
+    await rejectOldChoice();
+    await scan();
+    await source.reload();
+    await rejectOldChoice();
+    await source.goto(top+'/watch?case=stalechoice');
+    await source.evaluate(url => {
+      const frame = document.createElement('iframe'); frame.name = 'file-player'; frame.src = url;
+      document.body.append(frame);
+    },top+'/file-watch?variant=complete');
+    const embedded = source.frameLocator('iframe[name=file-player]');
+    await embedded.locator('meta[property="og:video"]').waitFor({state:'attached'});
+    await scan();
+    await source.frame({name:'file-player'}).evaluate(() => history.replaceState(null,'','#next'));
+    await rejectOldChoice();
+    await button.click();
+    await until(async () => (await jobs('saved')).includes(source.url()),'fresh choice saved');
+    await source.goto(top+'/file-watch?case=unrelatedframe');
+    await source.evaluate(url => {
+      document.querySelector('meta[property="og:video"]').remove();
+      const video = document.createElement('video');
+      video.preload = 'none'; video.setAttribute('aria-label','Main movie'); video.src = '/clip.mp4?_HLS_msn=1';
+      const frame = document.createElement('iframe'); frame.name = 'extra-player'; frame.src = url;
+      document.body.append(video,frame);
+    },top+'/file-watch');
+    await source.frameLocator('iframe[name=extra-player]').locator('meta[property="og:video"]').waitFor({state:'attached'});
+    const other = source.frame({name:'extra-player'});
+    await other.evaluate(() => { document.querySelector('meta[property="og:video"]').content = '/clip.mp4?_HLS_msn=2'; });
+    await chooser.goto(base+'/popup.html?tab='+tabId);
+    const mainMovie = chooser.locator('#files li').filter({hasText:'Main movie'}).getByRole('button');
+    await mainMovie.waitFor();
+    await other.evaluate(() => history.replaceState(null,'','#unrelated'));
+    await mainMovie.click();
+    await until(async () => (await jobs('saved')).includes(source.url()),'unrelated frame navigation must leave the selected movie available');
+    console.log('stale source, reload and embedded player choices cannot start a download; rescanning starts it');
+  } finally { await Promise.all([source.close(),chooser.close()]); }
+}
+
 export async function testDetectionNavigation({context,base,top,cdn,worker,until}) {
   const source = await context.newPage(), probe = await context.newPage();
   try {

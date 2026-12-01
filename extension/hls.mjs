@@ -1,6 +1,7 @@
 import { incompletePart, mp4BoxReader } from './mp4-boxes.mjs';
-import { httpUrl, timeLabel } from './media.mjs';
+import { fullPlaylistUrl, httpUrl, timeLabel } from './media.mjs';
 import { wholeBodyLength } from './http-complete.mjs';
+import { isStorageFull } from './storage-space.mjs';
 import { TsAudioHint } from './ts-audio-hint.mjs';
 
 function attrs(line) {
@@ -15,6 +16,7 @@ function attrs(line) {
 function resolveUri(uri, base) {
   const url = uri && httpUrl(uri, base);
   if (!url || uri.includes('{$')) throw new Error('このHLSの配信URL形式には対応していません。');
+  url.hash = '';
   return url.href;
 }
 
@@ -67,9 +69,9 @@ export function parsePlaylist(text, base, followingLive = false, allowGaps = fal
       if ((a.AUDIO && !sound) || (a.VIDEO && !image)) continue;
       if (!a.RESOLUTION && a.CODECS?.split(',').every(codec => /^(?:mp4a|aac|ac-3|ec-3|opus|flac)/i.test(codec.trim()))) continue;
       if (!records[i + 1] || records[i + 1].startsWith('#')) throw new Error('画質別の配信URLが見つかりません。');
-      const main = resolveUri(records[i + 1], base);
-      const url = image?.URI ? resolveUri(image.URI, base) : main;
-      const audioUrl = sound?.URI ? resolveUri(sound.URI, base) : main;
+      const main = fullPlaylistUrl(resolveUri(records[i + 1], base));
+      const url = image?.URI ? fullPlaylistUrl(resolveUri(image.URI, base)) : main;
+      const audioUrl = sound?.URI ? fullPlaylistUrl(resolveUri(sound.URI, base)) : main;
       const variant = { url, bandwidth: Number(a.BANDWIDTH) || 0, resolution: a.RESOLUTION || '' };
       if (audioUrl !== url) variant.audio = { url: audioUrl, name: sound?.NAME || sound?.LANGUAGE || '' };
       variants.push(variant);
@@ -80,7 +82,7 @@ export function parsePlaylist(text, base, followingLive = false, allowGaps = fal
     function noteMember(uri) {
       if (!uri || uri.includes('{$')) return;
       const resolved = httpUrl(uri, base);
-      if (resolved) members.add(resolved.href);
+      if (resolved) members.add(fullPlaylistUrl(resolved.href));
     }
     for (const rendition of renditions) noteMember(rendition.URI);
     for (const [i, line] of records.entries()) {
@@ -272,6 +274,13 @@ export async function loadPlan(url, checkAccess, signal = new AbortController().
 }
 
 function checkHeader(bytes, format) {
+  // A clean EOF can still cut off the very first packet. Give it the same bounded retry as a truncated later packet.
+  if (!bytes.length || (bytes[0] === 0x47 && bytes.length < 188)) throw incompletePart();
+  if (format === 'audio') {
+    const partialAdts = bytes[0] === 0xff && (bytes.length === 1 || (bytes[1] & 0xf6) === 0xf0) && bytes.length < 7;
+    const partialId3 = bytes.length < 10 && [0x49,0x44,0x33].every((byte,i) => i >= bytes.length || bytes[i] === byte);
+    if (partialAdts || partialId3) throw incompletePart();
+  }
   if (['ts', 'audio'].includes(format) && bytes.length >= 188 && bytes[0] === 0x47 && (bytes.length === 188 || bytes[188] === 0x47)) return 'ts';
   if (format === 'audio' && ((bytes.length >= 7 && bytes[0] === 0xff && (bytes[1] & 0xf6) === 0xf0) ||
       (bytes.length >= 10 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33))) return 'aac';
@@ -286,11 +295,11 @@ async function readChunk(reader, url, signal) {
   }
 }
 
-async function copyPart(part, format, writer, signal, checkAccess, fetchResource, audio, partStart, readableOrigins, audioHint) {
+async function copyPart(part, format, writer, signal, checkAccess, fetchResource, audio, partStart, readableOrigins, audioHint, fresh) {
   const ranged = part.start !== undefined;
   const headers = ranged ? { Range: 'bytes=' + part.start + '-' + part.end } : {};
   const stage = format === 'init' ? '初期化データ' : audio ? '音声区間' : '動画区間';
-  const response = await request(part.url, { headers, signal }, stage, fetchResource, readableOrigins);
+  const response = await request(part.url, { headers, signal, ...(fresh ? {cache:'no-store'} : {}) }, stage, fetchResource, readableOrigins);
   await checkRedirect(response, part.url, checkAccess);
   const reader = response.body.getReader();
   try {
@@ -326,12 +335,13 @@ async function copyPart(part, format, writer, signal, checkAccess, fetchResource
         if (value.length > n) await writer.write(value.subarray(n));
       }
     }
+    if (expected !== null && total !== expected) throw incompletePart();
     const openEndedAt = boxes?.finish();
     if (!boxes && !detected) {
       detected = checkHeader(prefix.subarray(0, used), format);
       await writer.write(prefix.subarray(0, used));
     }
-    if ((expected !== null && total !== expected) || (detected === 'ts' && total % 188 !== 0)) throw incompletePart();
+    if (detected === 'ts' && total % 188 !== 0) throw incompletePart();
     const openEndedSize = openEndedAt === undefined ? 0 : total - openEndedAt;
     if (openEndedSize && openEndedSize <= 0xffffffff) {
       // "To end of file" in a standalone segment must stop before the next appended segment.
@@ -368,8 +378,13 @@ function partWriter(writer, signal, checkAccess, fetchResource, audio, resolutio
   return async (part, format, segment) => {
     if (extendsToFileEnd) throw new Error('長さが未指定で4 GiB以上のMP4ボックスの後に、次の区間を連結できません。');
     try {
+      let fresh = false;
       const result = await retryTransient(() => copyPart(part, format, writer, signal, checkAccess, fetchResource, audio, position,
-        segment ? readableOrigins : undefined,audioHint), signal, () => writer.truncate(position));
+        segment ? readableOrigins : undefined,audioHint,fresh), signal, error => {
+        // A truncated 200/206 can already be cached. Re-read that segment from the source.
+        if (error.invalidMedia) fresh = true;
+        return writer.truncate(position);
+      });
       position += result.total;
       extendsToFileEnd = result.extendsToFileEnd;
       return result.total;
@@ -448,7 +463,7 @@ async function retryTransient(operation, signal, rollback) {
     try { return await operation(); }
     catch (error) {
       if (signal.aborted || !error.retryable || attempt >= 2) throw error;
-      if (rollback) await rollback();
+      if (rollback) await rollback(error);
       await delay(500 * (attempt + 1), signal);
     }
   }
@@ -497,6 +512,8 @@ export async function writeLivePlan(preview, writer, signal, stopSignal, checkAc
     }
   } catch (error) {
     if (signal.aborted) throw signal.reason;
+    // Once the destination runs out of space, trying to truncate a closed writer can hide the quota error.
+    if (isStorageFull(error)) throw error;
     if (!count) {
       if (stopSignal.aborted) throw new Error('最初の区間の取得前に停止しました。');
       throw error;

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { serveArchive637, testAutoGap637 } from './automatic-gaps.mjs';
 import { testMergeFailure, testMissingAudio } from './merge-failure.mjs';
 import { testModuleUpdate } from './module-update.mjs';
-import { testDetectionNavigation, testQueueDeparture, testReadyQueueNavigation } from './navigation.mjs';
+import { testDetectionNavigation, testQueueDeparture, testReadyQueueNavigation, testStaleSelection } from './navigation.mjs';
 import { testSourcePanelReload, testSourcePanelConnection } from './source-panel.mjs';
 import { serveTsFixture, testTsFallback, tsCases } from './ts-fallback.mjs';
 import { testTsSaveRecovery, tsRecoveryCases } from './ts-save-recovery.mjs';
@@ -485,7 +485,7 @@ try {
   });
   const downloadCount = () => worker.evaluate(async () => (await chrome.downloads.search({})).length);
   const cases = process.env.HLS_TEST_CASES?.split(',') || ['playback','moduleupdate','updateretry','retryengine','retrychoice','retrysavehandoff','retryadmission','retrycancelsave','listprogress','listfilters','directinline','directpermission','slowpanel','cleanupretry','queuerecovery','fragmentcheck','segment403','gapauto637','missingtrack','shortsound',...qualityModes,...damagedModes,'listlive','listfiles','listowner','listnative','listcapture','savelimit','wildcard','exact','private','framed','framedlegacy','parallel','latefolder','repeatname','nativefilename','observedfilename','cancelpicker','singlelive','partialicon','framedoff','topplayer','livestopinline','off','denied','frameddenied','ownerclosed','manual','live','publicframed', ...midTransfer,'preset','fileintegrity','nativefirst','folderpresets',
-    'detectroute','queueleave','queueclose','queuereload','readyroute','folderreply',...lostReplyCases,'pickerabort','stalecontrols','directbody','emptysource','capturebefore','capturewaiting','captureresume',...tsCases,...tsRecoveryCases,'audioratechecks','probebegin','probefetch','probequeue','probecommit','probeorphan','browsercompletion','startunsent','startack','startunavailable','panelconnection','panelreload'];
+    'detectroute','stalechoice','queueleave','queueclose','queuereload','readyroute','folderreply',...lostReplyCases,'pickerabort','stalecontrols','directbody','emptysource','capturebefore','capturewaiting','captureresume',...tsCases,...tsRecoveryCases,'audioratechecks','probebegin','probefetch','probequeue','probecommit','probeorphan','browsercompletion','startunsent','startack','startunavailable','panelconnection','panelreload'];
   for (const mode of cases) {
     if (mode === 'playback') { await testSavedPlayback(context,base); continue; }
     if (mode === 'audioratechecks') { await testAudioRate(context,base); continue; }
@@ -623,6 +623,10 @@ try {
     await worker.evaluate(enabled => chrome.storage.local.set({ streamDetection: enabled }), !['off','framedoff'].includes(mode));
     if (mode === 'detectroute') {
       await testDetectionNavigation({context,base,top,cdn,worker,until}); continue;
+    }
+    if (mode === 'stalechoice') {
+      await worker.evaluate(seedFolderSetting,{name:'stale-choice-test'});
+      await testStaleSelection({context,base,top,worker,until}); continue;
     }
     if (['queueleave','queueclose','queuereload'].includes(mode)) {
       let release;

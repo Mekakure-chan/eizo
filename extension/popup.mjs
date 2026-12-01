@@ -14,7 +14,7 @@ const view = params.get('view');
 let recovery;
 let streamJobFor;
 let observedDuringRecovery = [];
-let tab, sourceDocument, detectionOn = false, previousOrigins = [];
+let tab, sourceDocument, scannedFrames, detectionOn = false, previousOrigins = [];
 
 function message(text, isError = false) {
   status.textContent = text;
@@ -44,10 +44,25 @@ function showQueueButton(id) {
   open.onclick = () => sendQueue('queue-open', {id, sourceTabId:tab.id}).then(() => window.close()).catch(error => message(error.message,true));
 }
 
-async function enqueue(job) {
-  const opened = await openTransfer({ ...job, tabId: tab?.id, sourceDoc:job.sourceDoc || sourceDocument, sourceUrl: tab?.url, sourceTitle: tab?.title });
-  if (opened && ['hls','file'].includes(job.kind) && tab?.url) {
-    const id = await pageId(tab.url, !!tab.incognito);
+async function enqueue(job, documentId = job.documentId || job.pageSources?.find(source => source.playlistUrl === job.url)?.documentId) {
+  const sourceTab = tab, sourceDoc = job.sourceDoc || sourceDocument;
+  if (sourceTab && scannedFrames) {
+    const scanned = scannedFrames;
+    const current = await chrome.webNavigation.getAllFrames({tabId:sourceTab.id}).catch(() => null);
+    if (!current?.length) throw new Error('元の動画ページを確認できません。動画ページで拡張を開いてください。');
+    let frame = scanned.find(item => item.documentId === documentId) || scanned.find(item => item.frameId === 0);
+    while (frame) {
+      const now = current.find(item => item.frameId === frame.frameId);
+      if (!now || now.errorOccurred || now.documentId !== frame.documentId || now.url !== frame.url) {
+        if (await refresh()) message('動画ページが切り替わったため、現在の保存候補を再検出しました。');
+        return false;
+      }
+      frame = scanned.find(item => item.frameId === frame.parentFrameId);
+    }
+  }
+  const opened = await openTransfer({ ...job, tabId: sourceTab?.id, sourceDoc, sourceUrl: sourceTab?.url, sourceTitle: sourceTab?.title });
+  if (opened && ['hls','file'].includes(job.kind) && sourceTab?.url) {
+    const id = await pageId(sourceTab.url, !!sourceTab.incognito);
     const {page} = await readEntry(id);
     if (page?.runner === 'engine' && !page.sourcePanel) {
       message('このページでは進捗を表示できません。「キューを開く」で取得状況を確認できます。');
@@ -93,7 +108,7 @@ async function inspect(autoOpen) {
   }
   const frames = await chrome.webNavigation.getAllFrames({ tabId: tab.id }) || [];
   const top = frames.find(frame => frame.frameId === 0);
-  if (!top || top.url !== active.url && httpUrl(top.url)?.origin !== site.origin) {
+  if (!top || top.url !== active.url) {
     throw new Error('ページが切り替わりました。再検出してください。');
   }
   if (sourceId !== null && params.get('doc') && params.get('doc') !== top.documentId && recovery?.sourceUrl !== top.url) {
@@ -101,6 +116,7 @@ async function inspect(autoOpen) {
   }
   const docs = frames.filter(frame => !frame.errorOccurred && httpUrl(frame.url));
   sourceDocument = top.documentId;
+  scannedFrames = frames;
   const patterns = [...new Set(docs.filter(frame => httpUrl(frame.url).origin !== site.origin)
     .map(frame => hostPattern(frame.url)))];
   const granted = new Set();
@@ -127,6 +143,7 @@ async function inspect(autoOpen) {
     const key = candidate.provider + '/' + candidate.id;
     if (whole.has(key) && frame.frameId !== 0) continue;
     candidate.label = frame.frameId === 0 && tab.title ? tab.title : candidate.host + ' · ' + candidate.id;
+    candidate.documentId = frame.documentId;
     whole.set(key, candidate);
   }
   const snapshot = await chrome.runtime.sendMessage({op:'detected',tabId:tab.id,withHistory:true});
@@ -164,11 +181,11 @@ async function inspect(autoOpen) {
   }
   for (const { frame, result } of reports) {
     for (const item of result?.items || []) {
-      const url = fullPlaylistUrl(item.url);
+      const playlist = /\.m3u8$/i.test(new URL(item.url).pathname) || /mpegurl/i.test(item.type || '');
+      const url = playlist ? fullPlaylistUrl(item.url) : item.url;
       noteTime(url, item.seenAt);
       documents.set(url, frame.documentId);
-      if (!protectedDocs.has(frame.documentId) && item.fromPlayerRequest &&
-          (/\.m3u8$/i.test(new URL(url).pathname) || /mpegurl/i.test(item.type))) noteSource(url, frame);
+      if (!protectedDocs.has(frame.documentId) && item.fromPlayerRequest && playlist) noteSource(url, frame);
     }
   }
   const recovered = observedDuringRecovery.filter(item => !(item.seenAt < since.get(item.documentId)));
@@ -185,7 +202,9 @@ async function inspect(autoOpen) {
   }
   for (const frame of docs) {
     if (!protectedDocs.has(frame.documentId) && /\.m3u8$/i.test(httpUrl(frame.url).pathname)) {
-      items.push({ url: frame.url, source: 'resource' });
+      const url = fullPlaylistUrl(frame.url);
+      if (!documents.has(url)) documents.set(url,frame.documentId);
+      items.push({ url, source: 'resource' });
     }
   }
   const { videos, dash } = videosFrom(items, tab.title);
@@ -195,8 +214,7 @@ async function inspect(autoOpen) {
   })));
   if (view === 'capture' && sourceId !== null) {
     if (autoOpen && players.length === 1) {
-      await enqueue(players[0]);
-      window.close();
+      if (await enqueue(players[0])) window.close();
       return;
     }
     for (const player of players) row('players', player.label, player.width + '×' + player.height, 'キャプチャを開く', () => enqueue(player));
@@ -213,7 +231,8 @@ async function inspect(autoOpen) {
     return { ...video, url, sourceDoc: top.documentId, observedAt: seenAt.get(url) || Date.now(), pageSources: sources,
       ...(samePlayer ? { playbackResolution: playback.resolution } : {}) };
   };
-  const openStream = video => enqueue(streamJobFor(video, true));
+  const openStream = video => enqueue(streamJobFor(video, true), pageSources.get(video.url)?.documentId || documents.get(video.url));
+  const openVideo = video => enqueue(video, documents.get(video.url));
   const candidates = [...new Set([...known, ...streams.map(video => video.url)])];
   const previousUrl = recovery?.previous;
   const previous = previousUrl && new URL(previousUrl);
@@ -234,7 +253,7 @@ async function inspect(autoOpen) {
   if (autoOpen && sourceId === null) {
     const others = [...whole.values(), ...videos.filter(video => video.kind !== 'hls')];
     if (main && (known.size || !others.length)) { await openStream(main); return; }
-    if (!streams.length && others.length === 1) { await enqueue(others[0]); return; }
+    if (!streams.length && others.length === 1) { await openVideo(others[0]); return; }
   }
 
   const choices = main ? [main] : [...fresh, ...streams.filter(s => !fresh.includes(s) && s.url !== previousUrl)];
@@ -250,14 +269,14 @@ async function inspect(autoOpen) {
     row('streams', title, host + pathname, action, () => openStream(video));
   }
   for (const video of whole.values()) {
-    row('whole', video.label, video.host, '丸ごと保存', () => enqueue(video));
+    row('whole', video.label, video.host, '丸ごと保存', () => openVideo(video));
   }
   for (const video of videos) {
     if (video.kind === 'hls') continue;
     const format = video.extension.toUpperCase() || '動画';
     const size = video.width > 0 ? video.width + '×' + video.height : '';
     const meta = [format, size, timeLabel(video.duration), video.host].filter(Boolean).join(' · ');
-    row('files', video.label, meta, 'ダウンロード', () => enqueue(video));
+    row('files', video.label, meta, 'ダウンロード', () => openVideo(video));
   }
   for (const player of players) {
     row('players', player.label, player.width + '×' + player.height + ' · ' + player.host, 'キャプチャを開く', () => enqueue(player));
@@ -294,6 +313,7 @@ async function inspect(autoOpen) {
 
 async function refresh(autoOpen = false) {
   streamJobFor = null;
+  scannedFrames = sourceDocument = undefined;
   $('refresh').disabled = true;
   for (const id of ['streams', 'whole', 'files', 'players', 'frames']) {
     $(id).hidden = true;
@@ -302,8 +322,8 @@ async function refresh(autoOpen = false) {
   $('frames').open = false;
   $('notes').replaceChildren();
   message('ページを調べています…');
-  try { await inspect(autoOpen); }
-  catch (error) { message(error.message || 'ページを調べられませんでした。', true); }
+  try { await inspect(autoOpen); return true; }
+  catch (error) { message(error.message || 'ページを調べられませんでした。', true); return false; }
   finally { $('refresh').disabled = false; }
 }
 

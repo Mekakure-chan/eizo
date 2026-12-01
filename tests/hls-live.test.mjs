@@ -271,6 +271,61 @@ test('an archive retries an incomplete TS packet without duplicating the earlier
   assert.deepEqual(writer.data, Buffer.concat([packet(20), packet(21)]));
 });
 
+test('a short first packet is retried before gap skipping, and a non-media response is omitted once', async t => {
+  const reads = new Map();
+  const url = await fixture(t,(uri,res) => {
+    if (uri.pathname === '/stream.m3u8') return res.end(playlist(0,['a','b','c','html','end'].map(segment),true));
+    const name = uri.pathname.slice(1);
+    const attempt = (reads.get(name) || 0) + 1;
+    reads.set(name,attempt);
+    if (name === 'html') return res.end('<html>no media</html>');
+    const full = packet({a:1,b:2,c:3,end:4}[name]);
+    if (attempt === 1 && name !== 'end') return res.end(full.subarray(0,{a:0,b:1,c:187}[name]));
+    res.end(full);
+  });
+  const writer = file(), track = {segments:[]};
+  await writePlan(await loadPlan(url,allow),writer,signal(),()=>{},allow,undefined,track);
+  assert.deepEqual(Object.fromEntries(reads),{a:2,b:2,c:2,html:1,end:1});
+  assert.deepEqual(track.segments.map(part => part.byteEnd-part.byteStart),[376,376,376,0,376]);
+  assert.deepEqual(writer.data,Buffer.concat([1,2,3,4].map(packet)));
+});
+
+test('partial ADTS and ID3 headers are retried; an audio part that stays empty is skipped after the final attempt', async t => {
+  const reads = new Map();
+  const samples = Buffer.from([0xff,0xf1,0x50,0x80,0x01,0x7f,0xfc,0x21,0x10,0x04,0x60]);
+  const tagged = Buffer.concat([Buffer.from([0x49,0x44,0x33,4,0,0,0,0,0,0]),samples]);
+  const url = await fixture(t,(uri,res) => {
+    if (uri.pathname === '/stream.m3u8') return res.end(playlist(0,['aac','empty','tag'].map(segment),true));
+    const name = uri.pathname.slice(1);
+    const attempt = (reads.get(name) || 0) + 1;
+    reads.set(name,attempt);
+    const full = name === 'tag' ? tagged : samples;
+    res.end(name === 'empty' ? Buffer.alloc(0) : attempt === 1 ? full.subarray(0,2) : full);
+  });
+  const plan = await loadPlan(url,allow);
+  plan.audioRendition = true;
+  const writer = file(), track = {segments:[]};
+  await writePlan(plan,writer,signal(),()=>{},allow,undefined,track);
+  assert.deepEqual(Object.fromEntries(reads),{aac:2,empty:3,tag:2});
+  assert.deepEqual(writer.data,Buffer.concat([samples,tagged]));
+  assert.deepEqual(track.segments.map(s => s.byteEnd - s.byteStart),[11,0,21]);
+});
+
+test('a live write that exhausts storage reports the original quota failure after a complete segment', async t => {
+  const url = await fixture(t,(uri,res) => {
+    if (uri.pathname === '/stream.m3u8') return res.end(playlist(0,['first','second'].map(segment)));
+    res.end(packet(1));
+  });
+  const quota = new DOMException('disk full','QuotaExceededError');
+  const writer = file(), append = writer.write.bind(writer);
+  writer.write = async chunk => {
+    if (writer.position >= 376) throw quota;
+    await append(chunk);
+  };
+  writer.truncate = async () => { throw new DOMException('writer is closed','InvalidStateError'); };
+  await assert.rejects(writeLivePlan(await loadPlan(url,allow),writer,signal(),signal(),allow,()=>{}), error => error === quota);
+});
+
 test('HLS accepts a complete 206 segment and retries a shorter range even when the prefix contains whole TS packets', async t => {
   const first = packet(1), second = packet(2), last = packet(3);
   let attempts = 0;

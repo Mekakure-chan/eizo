@@ -49,6 +49,18 @@ test('duplicate metadata and player reports keep the duration and resolution of 
   }
 });
 
+test('media fragments and live reload directives do not split candidates or change the remaining query bytes', () => {
+  const base = 'https://example.test/view.m3u8?sig=a%2Bb&x=1&x=2';
+  const file = 'https://example.test/clip.mp4?id=1';
+  const {videos} = videosFrom([{url:base+'&_HLS_msn=17#t=0',source:'resource'},
+    {url:base+'#player?lang=en',source:'video',width:1280,height:720},
+    {url:file+'#t=15',source:'video',duration:60},{url:file,source:'meta'},
+    {url:file.replace('id=1','id=2'),source:'video'}]);
+  assert.deepEqual(videos.map(v=>v.url),[base,file,'https://example.test/clip.mp4?id=2']);
+  assert.equal(videos[0].width,1280);
+  assert.equal(videos[1].duration,60);
+});
+
 test('download filenames are valid on Windows and retain Japanese', () => {
   assert.equal(safeName('..CON.mp4', 'mp4'), '_CON.mp4');
   assert.equal(safeName('動画/第一話?.m3u8', 'ts'), '動画_第一話_.ts');
