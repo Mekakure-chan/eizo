@@ -268,7 +268,7 @@ export async function testDirectBodies({context,base,top,until,bytes}) {
       cutWebm:'failed',cutMkv:'failed',cutLiveWebm:'failed',liveWebm:'saved',
       goodMov:'saved',goodM4v:'saved',good3gp:'saved',shortMov:'failed',shortM4v:'failed',short3gp:'failed',cutMov:'failed',m4vHtml:'failed'});
     assert.deepEqual(files,{'good.mp4':[...bytes],'wrongSuffix.mp4':[...bytes],
-      'goodWebm.webm':[...webm],'goodMkv.mkv':[...mkv],'webmAsMkv.mkv':[...webm],'mkvAsWebm.mkv':[...mkv],
+      'goodWebm.webm':[...webm],'goodMkv.mkv':[...mkv],'webmAsMkv.webm':[...webm],'mkvAsWebm.mkv':[...mkv],
       'liveWebm.webm':[...liveWebm(webm)],
       'goodMov.mov':[...mov],'goodM4v.m4v':[...bytes],'good3gp.3gp':[...threeGp]});
     const title = '🎬'.repeat(64);

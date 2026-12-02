@@ -5,11 +5,11 @@ import { changedArchives } from '../ts-changes.mjs';
 import { tailArchives, testTail } from './ts-tail.mjs';
 
 const spaceCases = ['spacefolder','spacetemporary'];
-export const tsCases = ['tsstop','tsmanual','tsaskyes','tsaskno','tsauto','tsnative','tshealthy','shortplaylist','shortpacket',...spaceCases,...Object.keys(changedArchives),...Object.keys(tailArchives)];
+export const tsCases = ['tsstop','tsmanual','tsaskyes','tsaskno','tsauto','tsnative','tshealthy','shortplaylist','shortpacket','packetsync',...spaceCases,...Object.keys(changedArchives),...Object.keys(tailArchives)];
 const segmentReads = new Map();
 let partialPlaylistReads = 0;
 export const tsSegmentReads = mode => segmentReads.get(mode) || 0;
-const archiveFor = mode => ['shortplaylist','shortpacket'].includes(mode) ? 'tschange' : mode;
+const archiveFor = mode => ['shortplaylist','shortpacket','packetsync'].includes(mode) ? 'tschange' : mode;
 
 export function serveTsFixture(res, pathname, video) {
   const leaf = pathname.split('/').at(-1);
@@ -30,6 +30,13 @@ export function serveTsFixture(res, pathname, video) {
   const packet = Buffer.alloc(188,0xff);
   packet.set([0x47,0x1f,0xff,0x10]);
   const bytes = archive ? archive[parseInt(leaf,10)].data : leaf === 'first.ts' ? video : packet;
+  if (mode === 'packetsync' && leaf === '5.ts' && tsSegmentReads(mode) === 6) {
+    const damaged = Buffer.from(bytes);
+    assert.ok(damaged.length > 2*188);
+    damaged[2*188] = 0;
+    res.writeHead(200,{'Content-Type':'video/mp2t','Cache-Control':'public, max-age=3600'}).end(damaged);
+    return;
+  }
   if (mode === 'shortpacket' && leaf === '5.ts' && tsSegmentReads(mode) === 6) {
     res.writeHead(200,{'Content-Type':'video/mp2t','Cache-Control':'public, max-age=3600'}).end(bytes.subarray(0,53));
     return;
@@ -165,7 +172,7 @@ export async function testTsFallback({mode,context,base,top,worker,until,startFr
       if (healthy) assert.equal(Buffer.from(files[0][1]).subarray(4,8).toString(),'ftyp');
       else if (saved) assert.deepEqual(Buffer.from(files[0][1]),expected);
       if (changed) {
-        assert.equal(tsSegmentReads(mode),changedArchives[archiveCase].length + (mode === 'shortpacket' ? 1 : 0),'only an incomplete response is retried');
+        assert.equal(tsSegmentReads(mode),changedArchives[archiveCase].length + (['shortpacket','packetsync'].includes(mode) ? 1 : 0),'only the damaged response is retried');
         await checkChangedPlayback(index,archiveCase,files[0][1]);
       }
     }

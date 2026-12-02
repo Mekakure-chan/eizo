@@ -184,9 +184,10 @@ function media(req, res) {
     res.writeHead(200, {'Content-Type':'video/mp4'}).end(bytes);
     return;
   }
-  if (['singlelive','partialicon','listlive'].includes(scenario) && kind === 'playlist.m3u8') {
+  if (['singlelive','partialicon','liveoverlap','listlive'].includes(scenario) && kind === 'playlist.m3u8') {
     const sequence = scenario === 'partialicon' && ended.has(scenario) ? '#EXT-X-MEDIA-SEQUENCE:4\n' : '';
-    res.writeHead(200,{'Content-Type':'application/vnd.apple.mpegurl'}).end('#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n'+sequence+'#EXT-X-MAP:URI="1080p/init.mp4"\n#EXTINF:0.72,\n1080p/seg.m4s\n'+(ended.has(scenario)?'#EXT-X-ENDLIST\n':''));
+    const parts = scenario === 'liveoverlap' && ended.has(scenario) ? '#EXTINF:0.72,\n1080p/new.m4s\n#EXTINF:0.72,\n1080p/foreign.m4s\n' : '#EXTINF:0.72,\n1080p/seg.m4s\n';
+    res.writeHead(200,{'Content-Type':'application/vnd.apple.mpegurl'}).end('#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n'+sequence+'#EXT-X-MAP:URI="1080p/init.mp4"\n'+parts+(ended.has(scenario)?'#EXT-X-ENDLIST\n':''));
   } else if (qualityModes.has(scenario) && kind === 'playlist.m3u8') {
     res.writeHead(200, {'Content-Type':'application/vnd.apple.mpegurl'}).end(
       '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=12000,RESOLUTION=64x64\nlarge/video.m3u8\n' +
@@ -484,7 +485,7 @@ try {
     function assertClick() { if (!navigator.userActivation.isActive) throw Error('Missing save click'); }
   });
   const downloadCount = () => worker.evaluate(async () => (await chrome.downloads.search({})).length);
-  const cases = process.env.HLS_TEST_CASES?.split(',') || ['playback','moduleupdate','updateretry','retryengine','retrychoice','retrysavehandoff','retryadmission','retrycancelsave','listprogress','listfilters','directinline','directpermission','slowpanel','cleanupretry','queuerecovery','fragmentcheck','segment403','gapauto637','missingtrack','shortsound',...qualityModes,...damagedModes,'listlive','listfiles','listowner','listnative','listcapture','savelimit','wildcard','exact','private','framed','framedlegacy','parallel','latefolder','repeatname','nativefilename','observedfilename','cancelpicker','singlelive','partialicon','framedoff','topplayer','livestopinline','off','denied','frameddenied','ownerclosed','manual','live','publicframed', ...midTransfer,'preset','fileintegrity','nativefirst','folderpresets',
+  const cases = process.env.HLS_TEST_CASES?.split(',') || ['playback','moduleupdate','updateretry','retryengine','retrychoice','retrysavehandoff','retryadmission','retrycancelsave','listprogress','listfilters','directinline','directpermission','slowpanel','cleanupretry','queuerecovery','fragmentcheck','segment403','gapauto637','missingtrack','shortsound',...qualityModes,...damagedModes,'listlive','listfiles','listowner','listnative','listcapture','savelimit','wildcard','exact','private','framed','framedlegacy','parallel','latefolder','repeatname','nativefilename','observedfilename','cancelpicker','singlelive','partialicon','liveoverlap','framedoff','topplayer','livestopinline','off','denied','frameddenied','ownerclosed','manual','live','publicframed', ...midTransfer,'preset','fileintegrity','nativefirst','folderpresets',
     'detectroute','stalechoice','queueleave','queueclose','queuereload','readyroute','folderreply','folderpermissionscope',...lostReplyCases,'pickerabort','stalecontrols','directbody','emptysource','capturebefore','capturewaiting','captureresume','captureswitch',...tsCases,...tsRecoveryCases,'audioratechecks','probebegin','probefetch','probequeue','probecommit','probeorphan','browsercompletion','startunsent','startack','startunavailable','panelconnection','panelreload'];
   for (const mode of cases) {
     if (mode === 'playback') { await testSavedPlayback(context,base); continue; }
@@ -935,7 +936,7 @@ try {
     await original.goto(url);
     const frame = mode === 'topplayer' ? original.mainFrame() : original.frames().find(f => f.url().startsWith(player + '/'));
     const urls = [cdn + '/' + mode + '/playlist.m3u8', cdn + '/' + mode + '/1080p/video.m3u8'];
-    const initialReads = mode === 'manual' ? [] : ['singlelive','partialicon','listlive'].includes(mode) ? [urls[0]] : urls;
+    const initialReads = mode === 'manual' ? [] : ['singlelive','partialicon','liveoverlap','listlive'].includes(mode) ? [urls[0]] : urls;
     await frame.evaluate(() => { document.querySelector('video').muted = false; });
     assert.deepEqual(await frame.evaluate(async links => {
       const status = []; for (const link of links) { const r = await fetch(link, {credentials:'omit'}); await r.text(); status.push(r.status); }
@@ -958,7 +959,7 @@ try {
       const folderLabel = prefs.locator('#folder-name').filter({hasText:'テスト保存先'});
       await folderLabel.waitFor(); await prefs.reload(); await folderLabel.waitFor();
       await startFromToolbar(original, tabId);
-    } else if (['framed','framedlegacy','framedoff','topplayer','livestopinline','parallel','latefolder','cancelpicker','singlelive','partialicon','listlive'].includes(mode)) {
+    } else if (['framed','framedlegacy','framedoff','topplayer','livestopinline','parallel','latefolder','cancelpicker','singlelive','partialicon','liveoverlap','listlive'].includes(mode)) {
       await startFromToolbar(original, tabId);
     } else {
       chooser = await context.newPage();
@@ -1086,7 +1087,7 @@ try {
       await writeFile(path.join(scratch,mode+'.mp4'),first);
       await second.close(); await original.close(); console.log('parallel jobs kept independent state and exports'); continue;
     }
-    if (mode === 'singlelive' || mode === 'partialicon') {
+    if (['singlelive','partialicon','liveoverlap'].includes(mode)) {
       release();
       await original.waitForFunction(() => document.title.includes('DL中 1区間'));
       const index = await context.newPage();
@@ -1094,7 +1095,7 @@ try {
       const id = await index.evaluate(async url => (await import('./queue.mjs')).pageId(url),original.url());
       const row = index.locator('#list li[data-id="'+id+'"]');
       let interruption;
-      if (mode === 'partialicon') {
+      if (mode !== 'singlelive') {
         ended.add(mode);
         await original.waitForFunction(() => document.title.startsWith('一部取得・保存待ち'));
         await expectTabIcon(tabId,'waiting');
@@ -1106,7 +1107,13 @@ try {
       }
       await clickPanel(original,tabId,'保存');
       await original.waitForFunction(() => !document.querySelector('[data-embedded-video-download]'));
-      await writeFile(path.join(scratch,mode+'.mp4'),await lastNative());
+      const saved = await lastNative();
+      await writeFile(path.join(scratch,mode+'.mp4'),saved);
+      if (mode === 'liveoverlap') {
+        assert.equal(requests.some(req => req.scenario === mode && ['new.m4s','foreign.m4s'].includes(req.leaf)),false);
+        assert.deepEqual(saved,Buffer.concat([source.video.init,source.video.media]));
+        assert.match(interruption,/取得済みの区間/);
+      }
       await index.reload();
       await row.locator('.phase[data-state="saved"]').waitFor();
       assert.equal(await row.locator('.phase').textContent(),interruption ? '保存済み（一部）' : '保存済み');

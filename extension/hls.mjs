@@ -3,6 +3,7 @@ import { fullPlaylistUrl, httpUrl, timeLabel } from './media.mjs';
 import { wholeBodyLength } from './http-complete.mjs';
 import { isStorageFull } from './storage-space.mjs';
 import { TsAudioHint } from './ts-audio-hint.mjs';
+import { mpegSegmentReader } from './hls-packets.mjs';
 
 function attrs(line) {
   const result = {};
@@ -49,6 +50,10 @@ function playlistInteger(lines, tag, fallback) {
   const value = line.slice(prefix.length);
   if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) throw new Error('HLSの ' + tag + ' が不正です。');
   return Number(value);
+}
+
+function incompletePlaylist() {
+  return Object.assign(new Error('HLSの区間一覧が不完全です。'), {retryable:true});
 }
 
 export function parsePlaylist(text, base, followingLive = false, allowGaps = false) {
@@ -114,12 +119,15 @@ export function parsePlaylist(text, base, followingLive = false, allowGaps = fal
     } else if (line === '#EXT-X-GAP') {
       gap = true;
     } else if (line.startsWith('#EXT-X-BYTERANGE:')) {
+      if (range !== undefined) throw incompletePlaylist();
       range = line.slice(line.indexOf(':') + 1);
     } else if (line.startsWith('#EXTINF:')) {
-      pendingDuration = Number(line.slice(8).split(',')[0]);
-      if (!Number.isFinite(pendingDuration) || pendingDuration < 0) throw new Error('HLSの区間長が不正です。');
+      const value = line.slice(8).split(',')[0].trim();
+      if (pendingDuration !== undefined || !/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(value)) throw incompletePlaylist();
+      pendingDuration = Number(value);
+      if (!Number.isFinite(pendingDuration)) throw incompletePlaylist();
     } else if (!line.startsWith('#')) {
-      if (pendingDuration === undefined) throw new Error('HLSの区間情報が不足しています。');
+      if (pendingDuration === undefined) throw incompletePlaylist();
       parts.push({ ...makePart(line, range, base, parts.at(-1)), duration: pendingDuration, init, discontinuity, gap, programTime });
       if (programTime !== undefined) programTime += pendingDuration;
       duration += pendingDuration;
@@ -127,7 +135,7 @@ export function parsePlaylist(text, base, followingLive = false, allowGaps = fal
       gap = false;
     }
   }
-  if (!parts.length || pendingDuration !== undefined || range !== undefined) throw new Error('HLSの区間一覧が不完全です。');
+  if (!parts.length || pendingDuration !== undefined || range !== undefined) throw incompletePlaylist();
   if (!Number.isSafeInteger(sequence + parts.length)) throw new Error('HLSの区間番号が大きすぎます。');
   if (!live && !followingLive) parts.forEach((part, index) => checkSegment(part, parts[index - 1], allowGaps, true));
   return { parts, init: parts[0].init, duration, live, sequence, targetDuration, extension: parts[0].init ? 'mp4' : 'ts' };
@@ -273,20 +281,6 @@ export async function loadPlan(url, checkAccess, signal = new AbortController().
   throw new Error('HLSプレイリストの参照を解決できません。');
 }
 
-function checkHeader(bytes, format) {
-  // A clean EOF can still cut off the very first packet. Give it the same bounded retry as a truncated later packet.
-  if (!bytes.length || (bytes[0] === 0x47 && bytes.length < 188)) throw incompletePart();
-  if (format === 'audio') {
-    const partialAdts = bytes[0] === 0xff && (bytes.length === 1 || (bytes[1] & 0xf6) === 0xf0) && bytes.length < 7;
-    const partialId3 = bytes.length < 10 && [0x49,0x44,0x33].every((byte,i) => i >= bytes.length || bytes[i] === byte);
-    if (partialAdts || partialId3) throw incompletePart();
-  }
-  if (['ts', 'audio'].includes(format) && bytes.length >= 188 && bytes[0] === 0x47 && (bytes.length === 188 || bytes[188] === 0x47)) return 'ts';
-  if (format === 'audio' && ((bytes.length >= 7 && bytes[0] === 0xff && (bytes[1] & 0xf6) === 0xf0) ||
-      (bytes.length >= 10 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33))) return 'aac';
-  throw Object.assign(new Error('受信データが想定する動画形式と一致しません。保存を中止しました。'), {invalidMedia:true});
-}
-
 async function readChunk(reader, url, signal) {
   try { return await reader.read(); }
   catch (error) {
@@ -313,35 +307,18 @@ async function copyPart(part, format, writer, signal, checkAccess, fetchResource
       if (response.status !== 200 && response.status !== 206) throw new Error('配信元から完全な区間を取得できませんでした。');
       expected = wholeBodyLength(response,incompletePart);
     }
-    const boxes = format === 'init' || format === 'mp4' ? mp4BoxReader(format) : null;
-    const prefix = boxes ? null : new Uint8Array(189);
-    let used = 0, total = 0, detected;
+    const structure = format === 'init' || format === 'mp4' ? mp4BoxReader(format) : mpegSegmentReader(format === 'audio');
+    let total = 0;
     for (;;) {
       const { value, done } = await readChunk(reader, part.url, signal);
       if (done) break;
+      structure.push(value,total);
       survey?.push(value);
       total += value.byteLength;
-      if (boxes || detected) {
-        boxes?.push(value, total - value.byteLength);
-        await writer.write(value);
-        continue;
-      }
-      const n = Math.min(prefix.length - used, value.length);
-      prefix.set(value.subarray(0, n), used);
-      used += n;
-      if (used === prefix.length) {
-        detected = checkHeader(prefix, format);
-        await writer.write(prefix);
-        if (value.length > n) await writer.write(value.subarray(n));
-      }
+      await writer.write(value);
     }
     if (expected !== null && total !== expected) throw incompletePart();
-    const openEndedAt = boxes?.finish();
-    if (!boxes && !detected) {
-      detected = checkHeader(prefix.subarray(0, used), format);
-      await writer.write(prefix.subarray(0, used));
-    }
-    if (detected === 'ts' && total % 188 !== 0) throw incompletePart();
+    const openEndedAt = structure.finish();
     const openEndedSize = openEndedAt === undefined ? 0 : total - openEndedAt;
     if (openEndedSize && openEndedSize <= 0xffffffff) {
       // "To end of file" in a standalone segment must stop before the next appended segment.
@@ -469,6 +446,22 @@ async function retryTransient(operation, signal, rollback) {
   }
 }
 
+function checkLiveOverlap(previous, current, next) {
+  if (!previous) return;
+  const end = Math.min(next, previous.sequence + previous.parts.length, current.sequence + current.parts.length);
+  for (let n = Math.max(previous.sequence,current.sequence); n < end; n++) {
+    const a = previous.parts[n-previous.sequence], b = current.parts[n-current.sequence];
+    // A CDN can refresh its query parameters or move the same path to a mirror.
+    const pathChanged = a.url !== b.url && new URL(a.url).pathname !== new URL(b.url).pathname;
+    // Published dates can be rounded again when an older segment leaves the window.
+    const dateChanged = a.programTime !== undefined && b.programTime !== undefined &&
+      Math.abs(a.programTime-b.programTime) > Math.max(1,a.duration,b.duration);
+    if (pathChanged || a.start !== b.start || a.end !== b.end || a.discontinuity !== b.discontinuity || dateChanged) {
+      throw new Error('配信元が取得済みの区間を別の内容に変更したため、そこまでで取得を終了しました。');
+    }
+  }
+}
+
 export async function writeLivePlan(preview, writer, signal, stopSignal, checkAccess, progress, fetchResource) {
   const format = preview.audioRendition && !preview.init ? 'audio' : preview.extension;
   const requests = new AbortController();
@@ -478,7 +471,7 @@ export async function writeLivePlan(preview, writer, signal, stopSignal, checkAc
   if (signal.aborted || stopSignal.aborted) interrupt();
   const io = requests.signal;
   let bytes = 0, count = 0, duration = 0;
-  let next, previous;
+  let next, previous, lastWindow;
   const rollback = () => writer.truncate(bytes);
   const fetchPart = partWriter(writer, io, checkAccess, fetchResource, preview.audioRendition, preview.resolution,
     format === 'ts' ? (preview.tsAudioHint = {}) : null);
@@ -490,6 +483,7 @@ export async function writeLivePlan(preview, writer, signal, stopSignal, checkAc
       if (current.variant || current.extension !== preview.extension) throw new Error('配信の形式が変わりました。');
       next ??= current.sequence;
       if (next < current.sequence) throw new Error('未取得の区間が配信元の公開範囲から外れました。');
+      checkLiveOverlap(lastWindow,current,next);
       const pending = current.parts.slice(next - current.sequence);
       if (pending.length) await checkPartAccess(pending, checkAccess);
       for (const part of pending) {
@@ -503,6 +497,7 @@ export async function writeLivePlan(preview, writer, signal, stopSignal, checkAc
         previous = part;
         progress(count, bytes, duration, part);
       }
+      if (pending.length) lastWindow = current;
       if (!current.live) {
         if (current.sequence + current.parts.length < next) throw new Error('配信元の最終区間を確認できませんでした。');
         return { duration, count, bytes };

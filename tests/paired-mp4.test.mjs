@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { writePlan } from '../extension/hls.mjs';
 import { preparePair } from '../extension/paired-mp4.mjs';
-import { BlobSource, EncodedPacketSink, Input, MP4 } from '../extension/vendor/mediabunny-1.66.2.mjs';
+import { AdtsOutputFormat, BlobSource, BufferTarget, EncodedAudioPacketSource, EncodedPacketSink, Input, MP4, Output } from '../extension/vendor/mediabunny-1.66.2.mjs';
 
 // Small FFmpeg-generated fragmented MP4s. Both use track ID 1; the video includes B-frames.
 const fixture = async kind => new Blob([await readFile(new URL('./fixtures/' + kind + '-fragments.mp4', import.meta.url))]);
@@ -56,6 +57,39 @@ for (const live of [false, true]) {
 test('video alone cannot satisfy an external audio rendition', async () => {
   const file = await fixture('video');
   await assert.rejects(preparePair(file, file, capture, false, new AbortController().signal), {name:'Mp4MergeError', message:/音声トラック/});
+});
+
+test('retrying a cut packed AAC segment preserves every audio and video packet in the joined MP4', async () => {
+  const [v,a] = await Promise.all([fixture('video'),fixture('audio')]);
+  const input = new Input({source:new BlobSource(a),formats:[MP4]});
+  const target = new BufferTarget(), output = new Output({format:new AdtsOutputFormat(),target});
+  try {
+    const audio = await input.getPrimaryAudioTrack(), source = new EncodedAudioPacketSource('aac');
+    const decoderConfig = await audio.getDecoderConfig();
+    output.addAudioTrack(source);
+    await output.start();
+    for await (const packet of new EncodedPacketSink(audio).packets()) await source.add(packet,{decoderConfig});
+    await output.finalize();
+  } finally { input.dispose(); }
+  const signal = new AbortController().signal, good = new Uint8Array(target.buffer);
+  const url = 'https://example.test/audio.aac', track = {segments:[]}, chunks = [];
+  let reads = 0;
+  await writePlan({extension:'ts',audioRendition:true,parts:[{duration:1,url}]},{
+    write(chunk) { chunks.push(chunk); },
+    truncate(position) { assert.equal(position,0); chunks.length = 0; }
+  },signal,()=>{},async()=>{},async () => {
+    const body = ++reads === 1 ? good.subarray(0,-1) : good;
+    return Object.defineProperty(new Response(body),'url',{value:url});
+  },track);
+  assert.equal(reads,2);
+  const pair = await preparePair(v,new Blob(chunks),{video:{programTime:0},audio:{programTime:0}},false,signal);
+  try {
+    const joined = await write(pair,signal);
+    for (const [kind,original] of [['video',v],['audio',a]]) {
+      const source = await packets(original,kind), actual = await packets(joined,kind);
+      assert.deepEqual(actual.map(p=>p.data),source.map(p=>p.data));
+    }
+  } finally { pair.dispose(); }
 });
 
 test('the joined MP4 can be opened from its beginning and has a seek index', async () => {

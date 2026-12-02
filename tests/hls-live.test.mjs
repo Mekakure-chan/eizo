@@ -45,6 +45,105 @@ async function fixture(t, handler) {
 const allow = async () => {};
 const signal = () => new AbortController().signal;
 
+test('incomplete segment descriptions are reloaded before accepting an archive', async () => {
+  const url = 'https://example.test/archive.m3u8', full = playlist(0,[segment('first.ts'),segment('end.ts')],true);
+  for (const bad of [
+    full.replace('first.ts',''),full.replace('#EXTINF:1,','#EXTINF:,'),
+    full.replace('first.ts','#EXT-X-BYTERANGE:10@0\n#EXT-X-BYTERANGE:10@10\nfirst.ts')
+  ]) {
+    let reads = 0;
+    const fetchPlaylist = async () => Object.defineProperty(new Response(++reads === 1 ? bad : full),'url',{value:url});
+    const plan = await loadPlan(url,allow,signal(),null,fetchPlaylist,null,true);
+    assert.equal(reads,2);
+    assert.deepEqual(plan.parts.map(part => [new URL(part.url).pathname,part.duration]),[['/first.ts',1],['/end.ts',1]]);
+    await assert.rejects(loadPlan(url,allow,signal(),null,async () => Object.defineProperty(new Response(bad),'url',{value:url}),null,true),/区間/);
+  }
+});
+
+test('a replaced segment in an overlapping live window ends the original capture before the next segment', async t => {
+  let reads = 0;
+  const requests = [];
+  const url = await fixture(t,(uri,res) => {
+    if (uri.pathname === '/stream.m3u8') {
+      const changed = ++reads > 2;
+      // The last segment still matches. An earlier repeated number points to another broadcast.
+      return res.end(playlist(20,[segment(changed?'new.ts':'original.ts'),segment('same.ts'),...(changed?[segment('foreign.ts')]:[])],changed));
+    }
+    requests.push(uri.pathname);
+    res.end(packet(requests.length));
+  });
+  const writer = file();
+  const result = await writeLivePlan(await loadPlan(url,allow),writer,signal(),signal(),allow,()=>{});
+  assert.deepEqual(requests,['/original.ts','/same.ts']);
+  assert.match(result.interruption,/区間/);
+  assert.deepEqual(writer.data,Buffer.concat([packet(1),packet(2)]));
+});
+
+test('a TS sync error inside a whole-length segment is retried before saving or omitting it', async () => {
+  const good = Buffer.concat([packet(3),packet(4)]), damaged = Buffer.from(good);
+  damaged[2*188] = 0;
+  const url = 'https://example.test/archive.m3u8', reads = [];
+  const plan = parsePlaylist(playlist(0,['recover','omit','end'].map(segment),true),url);
+  const fetchPart = async (uri,options) => {
+    const name = new URL(uri).pathname.slice(1), bad = name === 'omit' || (name === 'recover' && !options.cache);
+    reads.push([name,options.cache || 'normal']);
+    const b = bad ? damaged : good;
+    const response = new ReadableStream({start(c) { for (const part of [b.subarray(0,195),b.subarray(195,376),b.subarray(376)]) c.enqueue(part); c.close(); }});
+    return Object.defineProperty(new Response(response),'url',{value:uri});
+  };
+  const writer = file(), track = {segments:[]};
+  await writePlan(plan,writer,signal(),()=>{},allow,fetchPart,track);
+  assert.deepEqual(reads,[['recover','normal'],['recover','no-store'],['omit','normal'],['omit','no-store'],['omit','no-store'],['end','normal']]);
+  assert.deepEqual(track.segments.map(p=>p.byteEnd-p.byteStart),[good.length,0,good.length]);
+  assert.deepEqual(writer.data,Buffer.concat([good,good]));
+});
+
+test('an overlapping live segment whose byte range changed cannot advance the capture', async () => {
+  const url = 'https://example.test/live.m3u8', media = 'https://example.test/one-file.ts';
+  const part = offset => '#EXTINF:1,\n#EXT-X-BYTERANGE:376@'+offset+'\n'+media;
+  const ranges = [];
+  let reloads = 0;
+  const fetchResource = async (uri,options) => {
+    let response;
+    if (uri === url) {
+      const changed = ++reloads > 2;
+      response = new Response(playlist(40,changed ? [part(376),part(752)] : [part(0)],changed));
+    } else {
+      const range = options.headers.Range;
+      ranges.push(range);
+      response = new Response(packet(1),{status:206,headers:{'Content-Range':range.replace('=',' ')+'/1504'}});
+    }
+    return Object.defineProperty(response,'url',{value:uri});
+  };
+  const writer = file(), plan = await loadPlan(url,allow,signal(),null,fetchResource);
+  const result = await writeLivePlan(plan,writer,signal(),signal(),allow,()=>{},fetchResource);
+  assert.match(result.interruption,/取得済みの区間/);
+  assert.deepEqual(ranges,['bytes=0-375']);
+  assert.deepEqual(writer.data,packet(1));
+});
+
+test('packed audio retries a cut AAC frame and incomplete ID3 payload; metadata alone cannot become an audio segment', async () => {
+  const frame = Buffer.from([0xff,0xf1,0x50,0x80,0x01,0x7f,0xfc,0x21,0x10,0x04,0x60]);
+  const crc = Buffer.from([0xff,0xf0,0x50,0x80,0x01,0xbf,0xfc,0,0,0x21,0x10,0x04,0x60]);
+  const tag = Buffer.from([0x49,0x44,0x33,4,0,0,0,0,0,3,1,2,3]);
+  const good = Buffer.concat([tag,frame,crc]);
+  const bad = {frame:good.subarray(0,-1),tag:tag.subarray(0,-1),empty:tag};
+  const plan = parsePlaylist(playlist(0,['frame','tag','empty','end'].map(segment),true),'https://example.test/archive.m3u8');
+  plan.audioRendition = true;
+  const counts = {}, writer = file(), track = {segments:[]};
+  const fetchPart = async (uri,options) => {
+    const name = new URL(uri).pathname.slice(1);
+    counts[name] = (counts[name] || 0)+1;
+    const b = (name === 'empty' || !options.cache) && bad[name] || good;
+    const stream = new ReadableStream({start(c) { for (let i=0;i<b.length;i+=2) c.enqueue(b.subarray(i,i+2)); c.close(); }});
+    return Object.defineProperty(new Response(stream),'url',{value:uri});
+  };
+  await writePlan(plan,writer,signal(),()=>{},allow,fetchPart,track);
+  assert.deepEqual(counts,{frame:2,tag:2,empty:3,end:1});
+  assert.deepEqual(track.segments.map(p=>p.byteEnd-p.byteStart),[good.length,good.length,0,good.length]);
+  assert.deepEqual(writer.data,Buffer.concat([good,good,good]));
+});
+
 test('an incomplete HTTP playlist is retried before any archive segment is accepted', async () => {
   const url = 'https://example.test/archive.m3u8';
   const first = '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:1\n'+segment('a.ts')+'\n';
@@ -180,7 +279,8 @@ test('starts at the fresh window, ignores repeated segments and closes at ENDLIS
   const url = await fixture(t, (uri, res) => {
     if (uri.pathname === '/stream.m3u8') {
       const ids = windows[Math.min(reads++, windows.length - 1)];
-      res.end(playlist(ids[0], ids.map(id => segment(id + '.ts?revision=' + reads)), reads >= windows.length));
+      const date = new Date(Date.UTC(2026,0,1) + ids[0]*1000 + (reads%2)*6).toISOString();
+      res.end(playlist(ids[0], ['#EXT-X-PROGRAM-DATE-TIME:'+date,...ids.map(id => segment(id + '.ts?revision=' + reads))], reads >= windows.length));
     } else {
       const id = parseInt(uri.pathname.slice(1), 10);
       media.push(id);

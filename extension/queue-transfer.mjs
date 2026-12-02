@@ -121,7 +121,7 @@ async function checkMatroskaFile(file, extension, expected, signal) {
       const end = await track.computeDurationOrNull();
       checkTrackDuration(track.type === 'video' ? '映像' : 'メディア', expected, end == null ? 0 : end - await track.getFirstTimestamp());
     }
-    return await input.getFormat() === MATROSKA ? 'mkv' : extension;
+    return await input.getFormat() === WEBM ? 'webm' : 'mkv';
   } finally {
     signal.removeEventListener('abort',dispose);
     dispose();
