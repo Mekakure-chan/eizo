@@ -64,13 +64,14 @@
       actions.append(el);
       return el;
     }
+    const grantFolder = button('保存先を許可', 'grant-folder');
     const save = button('保存', 'save'), stop = button('取得を停止', 'stop');
     const declineTs = button('保存しない', 'discard');
     const rescan = button('配信を再検出', 'rescan');
     const retry = button('再取得', 'retry');
     const skip = button('欠損区間をスキップして再取得', 'skip-gaps');
     button('キューを開く', 'open').className = 'open';
-    save.className = 'primary';
+    grantFolder.className = save.className = 'primary';
     box.append(label, actions, bar, hint); root.append(box);
     function sourceTitle() {
       const title = document.title, oldPrefix = tabCaption && tabCaption + ' · ';
@@ -145,7 +146,8 @@
         hint.textContent = view.hint;
         bar.hidden = !['fetching','saving'].includes(view.phase) || view.saveStage === 'choosing';
         if (Number.isFinite(view.progress)) bar.value = view.progress; else bar.removeAttribute('value');
-        save.hidden = view.phase !== 'ready' || view.folderPermission;
+        grantFolder.hidden = !needsPermission;
+        save.hidden = view.phase !== 'ready' || needsPermission;
         save.textContent = view.tsFallback ? 'TSで保存' : view.spaceBlocked ? '保存を再試行' : '保存';
         askingForTs = view.phase === 'ready' && view.tsFallback === 'ask';
         declineTs.hidden = !askingForTs;

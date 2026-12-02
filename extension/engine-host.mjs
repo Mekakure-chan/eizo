@@ -5,11 +5,11 @@ import { savedDetails } from './saved-state.mjs';
 import { hostPattern, httpUrl } from './media.mjs';
 import { openSourceChoices, requireOrigins } from './jobs.mjs';
 import { dropFiles, runLock } from './queue-files.mjs';
-import { getSaveFolder, registerSaveFolder, removeSaveFolder, selectSaveFolder } from './save-folder.mjs';
+import { getFolderSettings, getSaveFolder, registerSaveFolder, removeSaveFolder, selectedFolder, selectSaveFolder } from './save-folder.mjs';
 import { originalTarget } from './queue-player.mjs';
 import { hlsFetchFor } from './page-request.mjs';
 import { allEntries, finishFolderCheck, handleQueueRequest, managerSender, matchesFolderCheck, omissionText, phaseLabel, readEntry, readGapPreference,
-  readTsFallback, reconcileUpdateFailure, recoverBackgroundRun, sourceTabHint, statusPrefix, unownedTabAcquisition, writeRunState, writeState } from './queue.mjs';
+  readTsFallback, reconcileUpdateFailure, recoverBackgroundRun, showFolderPermission, sourceTabHint, statusPrefix, unownedTabAcquisition, writeRunState, writeState } from './queue.mjs';
 import { blocksUpdateRetry, isAcquisitionUpdateFailure, isUpdateModuleError } from './update-retry.mjs';
 
 const engineUrl = chrome.runtime.getURL('engine.html');
@@ -130,7 +130,7 @@ async function sendView(page, state) {
   if (phase === 'ready') {
     if (state.folderPermission) {
       caption = '保存先の許可待ち';
-      hint = 'ダウンロード一覧で「自動保存を許可」を押してください。このタブは閉じられます。';
+      hint = '「保存先を許可」から、登録済みのフォルダーにこの動画を保存できます。';
     } else if (!spaceBlocked) {
       const later = 'このタブを閉じても「ダウンロード一覧」から保存できます。';
       hint = (state.tsFallback || state.output?.interruption || state.text?.startsWith('保存')) && hint ? hint + ' ' + later : later;
@@ -321,6 +321,30 @@ async function saveWaitingInScope(incognito, permissionOnly = false) {
   return true;
 }
 
+function folderPermissionUrl(page, folderId) {
+  const params = new URLSearchParams({id:page.id, run:page.run, folder:folderId});
+  return chrome.runtime.getURL('folder-permission.html') + '?' + params;
+}
+
+async function permitSourceSave(page, state, confirmedFolderId) {
+  if (state?.phase !== 'ready' || !state.folderPermission || state.tsFallback === 'ask') {
+    throw new Error('この動画の保存先の許可待ちは終了しました。');
+  }
+  const target = selectedFolder(await getFolderSettings(page.incognito ? 'private' : 'normal'));
+  if (!target && confirmedFolderId === undefined) {
+    return command(page,'save-folder',false,false,{...folderCheckFor(state),folderId:null});
+  }
+  if (!target || (confirmedFolderId !== undefined && target.id !== confirmedFolderId)) {
+    throw new Error('保存先の設定が変わりました。元タブで現在の保存状況を確認してください。');
+  }
+  if (await target.handle.queryPermission({mode:'readwrite'}) === 'granted') {
+    return command(page,'save-folder',false,false,{...folderCheckFor(state),folderId:target.id});
+  }
+  if (confirmedFolderId !== undefined) throw new Error('保存先への書き込み許可が必要です。取得済みの動画は保存待ちです。');
+  await showFolderPermission(folderPermissionUrl(page,target.id),page.incognito);
+  return true;
+}
+
 async function updateSaveFolders(msg) {
   const incognito = !!chrome.extension.inIncognitoContext, scope = incognito ? 'private' : 'normal';
   let result;
@@ -399,13 +423,18 @@ async function fromEngine(msg) {
 
 async function action(msg, sender) {
   const {page,state} = await entry(msg);
-  if (page.runner !== 'engine' && !['save','save-folder','discard'].includes(msg.action) && !(msg.action === 'cancel' && state.backgroundSave)) return false;
+  if (page.runner !== 'engine' && msg.op !== 'folder-granted' && !['save','save-folder','discard','grant-folder'].includes(msg.action) && !(msg.action === 'cancel' && state.backgroundSave)) return false;
   const source = msg.op === 'source-action';
   if (source) {
     if (sender.tab?.id !== page.job.tabId || sender.frameId !== 0 || sender.documentId !== page.job.sourceDoc ||
         sender.url !== page.sourceUrl || sender.tab.incognito !== page.incognito) return false;
     const top = await chrome.webNavigation.getFrame({tabId:sender.tab.id, frameId:0}).catch(() => null);
     if (top?.url !== page.sourceUrl || top.documentId !== sender.documentId) return false;
+    if (msg.action === 'grant-folder') return permitSourceSave(page,state);
+  } else if (msg.op === 'folder-granted') {
+    if (!sender.tab || sender.frameId !== 0 || sender.tab.incognito !== page.incognito || typeof msg.folderId !== 'string' ||
+        sender.url !== folderPermissionUrl(page,msg.folderId)) return false;
+    return permitSourceSave(page,state,msg.folderId);
   } else if (msg.op === 'popup-resume') {
     if (sender.url !== chrome.runtime.getURL('popup.html') || msg.sourceTabId !== page.job.tabId ||
         state.phase !== 'permission' || !state.permission || !await chrome.permissions.contains(state.permission)) return false;
@@ -478,7 +507,7 @@ export function registerEngine() {
     let task;
     if (msg?.destination === 'hls-host' && sender.url === engineUrl) task = fromEngine(msg);
     else if (msg?.op === 'save-ready-to-folder') task = managerSender(sender) ? saveWaitingInScope(sender.tab.incognito,true) : Promise.resolve(false);
-    else if (['source-action','engine-action','popup-resume','list-action'].includes(msg?.op)) task = action(msg,sender);
+    else if (['source-action','engine-action','popup-resume','list-action','folder-granted'].includes(msg?.op)) task = action(msg,sender);
     else return;
     task.then(value => reply({ok:true,value}), error => reply({ok:false,error:error.message,flags:{origins:error.origins,permission:error.permission}}));
     return true;

@@ -5,6 +5,8 @@
   const badges = {
     active: ['#1767bf', '#fff', 'M8 3h4v6h3.5L10 15 4.5 9H8z'],
     writing: ['#783db9', '#fff', 'M5.4 3.5h9.2l2.6 6.5H2.8z M2.5 11.5h15V15a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 15z M12.5 13h2.5v2h-2.5z'],
+    queued: ['#12647a', '#fff', 'M10 2a8 8 0 1 0 0 16 8 8 0 0 0 0-16z M10 4.3a5.7 5.7 0 1 1 0 11.4 5.7 5.7 0 0 1 0-11.4z M9 5.5h2v4l3 1.8-1 1.7-4-2.4z'],
+    folderPermission: ['#a04b00', '#fff', 'M7 3a5 5 0 1 0 1.9 9.6l4.9 4.9H17v-3h-2v-2h-2l-1.5-1.6A5 5 0 0 0 7 3z M6.4 5.4a1.6 1.6 0 1 1 0 3.2 1.6 1.6 0 0 1 0-3.2z'],
     waiting: ['#ffc04b', '#422700', 'M5 4h3.5v12H5zm6.5 0H15v12h-3.5z'],
     error: ['#be3342', '#fff', 'M8 3.5h4l-.6 8H8.6zm.3 10h3.4V17H8.3z'],
     ready: ['#13834d', '#fff', 'M2.6 10.3l2.3-2.4 3.5 3.4 6.8-7 2.3 2.2-9.1 9.5z'],
@@ -121,7 +123,9 @@
       if (remaining !== null && remaining <= 0) return paint('waiting', '進捗更新待ち');
       if (remaining !== null) timer = setTimeout(() => paint('waiting', '進捗更新待ち'), remaining);
       if (phase === 'fetching' || phase === 'recording') paint('active');
+      else if (phase === 'saveQueued' && saveStage !== 'choosing') paint('queued');
       else if (phase === 'saving' && saveStage !== 'choosing') paint('writing');
+      else if (phase === 'ready' && folderPermission) paint('folderPermission', '保存先の許可待ち');
       else if (phase === 'ready' && spaceBlocked) paint('error');
       else if (phase === 'ready' && tsFallback === 'ask') paint('waiting');
       else if (phase === 'ready' && !folderPermission) paint(partial ? 'waiting' : 'ready', partial && !tsFallback ? '一部取得・保存待ち' : undefined);

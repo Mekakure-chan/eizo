@@ -3,6 +3,139 @@ import { seedFolderSetting } from './folder-presets.mjs';
 
 const panelSelector = '[data-embedded-video-download]';
 
+export async function testSourceFolderPermission({context,base,top,worker,startFromToolbar,panelView,clickPanel,expectTabIcon,until,bytes}) {
+  const folder = '許可範囲テスト', control = await context.newPage();
+  const sources = [await context.newPage(),await context.newPage()], ids = [];
+  const permissionPages = () => context.pages().filter(p => p.url().startsWith(base+'/folder-permission.html?'));
+  const opened = new Set();
+  const watch = page => page.on('framenavigated', frame => {
+    if (frame === page.mainFrame()) opened.add(frame.url().split('?')[0]);
+  });
+  context.on('page',watch);
+  try {
+    await control.goto(base+'/transfer.html');
+    await worker.evaluate(seedFolderSetting,{name:folder});
+    await control.evaluate(() => {
+      localStorage.setItem('fixture-folder-prompt','1');
+      return new Promise(held => { void navigator.locks.request('embedded-video-saver/export/0',
+        () => new Promise(release => { window.releaseSourceWriter = release; held(); })); });
+    });
+    await worker.evaluate(async name => {
+      const native = FileSystemDirectoryHandle.prototype.queryPermission;
+      globalThis.restoreSourceGrant = () => { FileSystemDirectoryHandle.prototype.queryPermission = native; };
+      await chrome.storage.session.set({fixtureSourcePrompt:true});
+      FileSystemDirectoryHandle.prototype.queryPermission = async function(options) {
+        if (this.name === name && (await chrome.storage.session.get('fixtureSourcePrompt')).fixtureSourcePrompt) return 'prompt';
+        return native.call(this,options);
+      };
+    },folder);
+    for (const [i,page] of sources.entries()) {
+      await page.goto(top+'/file-watch?case=source-folder-'+i);
+      ids[i] = await worker.evaluate(async url => (await chrome.tabs.query({url}))[0].id,page.url());
+      await startFromToolbar(page,ids[i]);
+      await page.waitForFunction(() => document.title.startsWith('自動保存の順番待ち'));
+      await expectTabIcon(ids[i],'queued');
+    }
+    await control.evaluate(() => releaseSourceWriter());
+    for (const [i,page] of sources.entries()) {
+      await page.waitForFunction(() => document.title.startsWith('保存先の許可待ち'));
+      await expectTabIcon(ids[i],'folderPermission');
+      assert.ok((await panelView(ids[i],'保存先を許可')).point);
+    }
+    await panelView(ids[0],'保存先を許可',true);
+    assert.equal(permissionPages().length,0,'a synthetic source click cannot request filesystem permission');
+    const open = async () => {
+      await clickPanel(sources[0],ids[0],'保存先を許可');
+      await until(() => permissionPages().length === 1,'one permission window for this video');
+      const grant = permissionPages()[0];
+      await grant.locator('#grant').waitFor();
+      return grant;
+    };
+    let grant = await open();
+    assert.equal(await grant.evaluate(async () => (await chrome.windows.getCurrent()).type),'popup');
+    assert.ok((await grant.locator('#status').textContent()).includes(folder));
+    await clickPanel(sources[0],ids[0],'保存先を許可');
+    await grant.waitForFunction(() => document.hasFocus());
+    assert.deepEqual(permissionPages(),[grant],'repeat clicks focus the same permission window');
+    await grant.evaluate(() => {
+      FileSystemDirectoryHandle.prototype.requestPermission = async () => 'denied';
+    });
+    await grant.locator('#grant').click();
+    await grant.locator('#status').filter({hasText:'保存待ち'}).waitFor();
+    await grant.close();
+    assert.ok((await panelView(ids[0],'保存先を許可')).point);
+
+    // Simulate a preset change while Chrome's permission prompt is open, before
+    // the worker receives the folder-settings notification. The old click cannot save to either folder.
+    grant = await open();
+    await grant.evaluate(() => {
+      FileSystemDirectoryHandle.prototype.requestPermission = () => new Promise(resolve => { window.finishPrompt = resolve; });
+    });
+    await grant.locator('#grant').click();
+    await grant.waitForFunction(() => typeof window.finishPrompt === 'function');
+    await control.evaluate(async () => {
+      const {getFolderSettings,registerSaveFolder,selectSaveFolder} = await import('./save-folder.mjs');
+      const second = await (await navigator.storage.getDirectory()).getDirectoryHandle('変更先',{create:true});
+      await registerSaveFolder('normal',second);
+      const settings = await getFolderSettings('normal');
+      await selectSaveFolder('normal',settings.slots.find(slot => slot?.handle.name === '変更先').id);
+    });
+    await grant.evaluate(() => finishPrompt('granted'));
+    await grant.locator('#status').filter({hasText:'設定が変わりました'}).waitFor();
+    await expectTabIcon(ids[0],'folderPermission');
+    assert.equal(await control.evaluate(async () => {
+      const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('変更先');
+      return (await Array.fromAsync(dir.keys())).length;
+    }),0);
+    await grant.close();
+    await control.evaluate(async () => (await import('./save-folder.mjs')).selectSaveFolder('normal','legacy'));
+
+    // Grant the real test directory in a trusted click. Closing the helper or granting
+    // one job must leave the staged video in another source tab intact.
+    grant = await open();
+    const url = new URL(grant.url());
+    const message = {op:'folder-granted',id:url.searchParams.get('id'),run:url.searchParams.get('run'),folderId:url.searchParams.get('folder')};
+    assert.equal((await control.evaluate(msg => chrome.runtime.sendMessage(msg),message)).value,false,'another extension page cannot confirm this grant');
+    await grant.evaluate(() => {
+      const native = FileSystemDirectoryHandle.prototype.requestPermission;
+      FileSystemDirectoryHandle.prototype.requestPermission = async function(options) {
+        if (!navigator.userActivation.isActive || options.mode !== 'readwrite') throw Error('Expected a readwrite permission click');
+        const result = await native.call(this,options);
+        if (result === 'granted') {
+          localStorage.removeItem('fixture-folder-prompt');
+          await chrome.storage.session.remove('fixtureSourcePrompt');
+        }
+        return result;
+      };
+    });
+    await grant.locator('#grant').click();
+    await sources[0].waitForFunction(() => document.title.startsWith('保存済み'));
+    await until(() => permissionPages().length === 0,'the grant window to close');
+    await expectTabIcon(ids[0],'saved');
+    await expectTabIcon(ids[1],'folderPermission');
+    await clickPanel(sources[1],ids[1],'保存先を許可');
+    await sources[1].waitForFunction(() => document.title.startsWith('保存済み'));
+    assert.equal(await control.evaluate(async name => {
+      const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle(name);
+      return (await Array.fromAsync(dir.keys())).filter(name => name.startsWith('clip')).length;
+    },folder),2,'one file per source');
+    for (const filename of ['clip.mp4','clip (2).mp4']) {
+      const data = await control.evaluate(async ({folder,filename}) => {
+        const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle(folder);
+        return [...new Uint8Array(await (await (await dir.getFileHandle(filename)).getFile()).arrayBuffer())];
+      },{folder,filename});
+      assert.deepEqual(Buffer.from(data),bytes);
+    }
+    assert.ok(!opened.has(base+'/manager.html'),'granting from the original tab never opens the list or queue');
+    console.log('source tabs show separate queue and permission icons; deny, refocus, grant and already-granted paths preserve both videos');
+  } finally {
+    context.off('page',watch);
+    await control.evaluate(() => { window.releaseSourceWriter?.(); localStorage.removeItem('fixture-folder-prompt'); }).catch(() => {});
+    await worker.evaluate(async () => { globalThis.restoreSourceGrant?.(); delete globalThis.restoreSourceGrant; await chrome.storage.session.remove('fixtureSourcePrompt'); });
+    await Promise.all([...permissionPages(),...sources,control].map(page => page.close()));
+  }
+}
+
 async function readyPanel(page, name, {context,top,worker,startFromToolbar,panelView,until}) {
   await page.goto(top+'/file-watch?case='+name);
   const loaded = await page.evaluate(() => {

@@ -94,7 +94,7 @@ async function writeDestination(page, saving, ext, folder, signal, rpc, write) {
   }
 }
 
-async function save(page, ready, raw, folderOnly, tsMode, signal, rpc, write) {
+async function save(page, ready, raw, folderOnly, tsMode, signal, rpc, write, confirmedFolderId) {
   const sourceExtension = ready.output.extension;
   ready = {...ready,folderPermission:false,spaceBlocked:false,backgroundSave:false,saveStage:null,progressDetail:null,destinationName:null};
   if (ready.output.raw && (raw || ready.tsFallback === 'ask' || ready.output.extension === 'ts')) {
@@ -107,6 +107,8 @@ async function save(page, ready, raw, folderOnly, tsMode, signal, rpc, write) {
     // Both formats belong to the same save, with one writer slot and one destination.
     const settings = await getFolderSettings(page.incognito ? 'private' : 'normal');
     const target = selectedFolder(settings);
+    // A different preset may have been selected while Chrome displayed the permission prompt.
+    if (confirmedFolderId !== undefined && (target?.id ?? null) !== confirmedFolderId) return;
     folder = target?.handle;
     if (!folder && folderOnly) {
       await write({...ready,text:'「保存」を押して保存先を選べます。'},phase);
@@ -146,7 +148,7 @@ async function save(page, ready, raw, folderOnly, tsMode, signal, rpc, write) {
       const folderPermission = !!folder && ['NotAllowedError','SecurityError'].includes(error.name);
       const canceled = error.name === 'AbortError' || /cancel(?:ed|led)/i.test(error.message);
       const warning = error instanceof SaveSpaceError ? error.message : saveSpaceWarning(error);
-      const text = folderPermission ? '保存先「' + folder.name + '」に書き込む許可が必要です。一覧の「自動保存を許可」か、個別キューの「保存先を再許可して保存」を押してください。'
+      const text = folderPermission ? '保存先「' + folder.name + '」への書き込み許可が必要です。取得済みの動画は保存待ちです。'
         : warning || (canceled ? '保存をキャンセルしました。取得済みの動画は保存待ちです。' : '保存できませんでした。' + error.message);
       await write({...ready,text,folderPermission,spaceBlocked:!!warning}, phase);
     }
@@ -204,7 +206,7 @@ async function perform({page,action,raw,folderCheck,tsMode}, controller, stop) {
       if (!matchesFolderCheck(ready,folderCheck)) return;
       if (action === 'discard') {
         if (await write({phase:'canceled',text:'取得済みの動画を破棄しました。',progress:null},'ready',ready.output?.extension)) await dropFiles(page.run);
-      } else await save(page,ready,raw,action === 'save-folder',tsMode,controller.signal,rpc,write);
+      } else await save(page,ready,raw,action === 'save-folder',tsMode,controller.signal,rpc,write,folderCheck?.folderId);
     });
   } else if (action === 'cancel' && ['permission','reader','method'].includes(state.phase)) {
     await write({phase:'canceled',text:'取得を中止しました。',progress:null},state.phase);
@@ -220,7 +222,8 @@ function start(request) {
   if (active) {
     const differentSave = folderCheck && active.folderCheck && (folderCheck.text !== active.folderCheck.text ||
       folderCheck.folderSavePending !== active.folderCheck.folderSavePending ||
-      folderCheck.extension !== active.folderCheck.extension || folderCheck.tsDecision !== active.folderCheck.tsDecision);
+      folderCheck.extension !== active.folderCheck.extension || folderCheck.tsDecision !== active.folderCheck.tsDecision ||
+      folderCheck.folderId !== active.folderCheck.folderId);
     if (action === 'stop') active.stop.abort();
     else if (action === 'cancel') active.controller.abort();
     else if (action !== active.action || differentSave) void active.done.then(() => start(request));

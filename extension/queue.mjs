@@ -49,6 +49,7 @@ export function phaseLabel(state) {
   if (state.phase === 'saving' && state.saveStage === 'committing') return '保存を確定中';
   if (state.phase === 'saving' && state.saveStage === 'preparing') return '保存準備中';
   if (['saving','saveQueued'].includes(state.phase) && state.saveStage === 'choosing') return '保存先を選択中';
+  if (state.phase === 'saveQueued' && state.destinationName) return '自動保存の順番待ち';
   return phaseNames[state.phase] || state.phase;
 }
 export const keepsPlace = phase => ['queued', 'updateRetry', 'fetching', 'method', 'permission', 'setup', 'recording', 'ready', 'saveQueued', 'saving'].includes(phase);
@@ -177,6 +178,7 @@ export function matchesFolderCheck(state, check) {
   // Older queue tabs publish the completion message without the pending flag.
   return state?.phase === 'ready' && (!check || (
     !!state.folderSavePending === !!check.folderSavePending && state.text === check.text &&
+    (check.folderId === undefined || state.folderPermission) &&
     (!check.extension || state.output?.extension === check.extension) &&
     (check.tsDecision === undefined || (state.tsFallback === 'ask') === check.tsDecision)));
 }
@@ -222,16 +224,25 @@ async function installSourcePanel(job) {
   return result.some(r => r.frameId === 0 && r.documentId === job.sourceDoc && r.result === job.sourceUrl);
 }
 
-async function showTab(url, incognito, windowId, owner) {
+async function showTab(url, incognito, windowId, owner, popup = false) {
   let tab = await existingTab(url, incognito, owner);
   if (tab) {
     await chrome.tabs.update(tab.id, { active: true });
     await chrome.windows.update(tab.windowId, { focused: true });
   } else {
-    tab = await chrome.tabs.create({ url, active:true, ...(Number.isInteger(windowId) ? { windowId } : {}) });
-    opening.set(incognito + url, { id: tab.id, time: Date.now() });
+    if (popup) {
+      const win = await chrome.windows.create({url, incognito, type:'popup', focused:true, width:440, height:290});
+      [tab] = win.tabs || await chrome.tabs.query({windowId:win.id});
+    } else tab = await chrome.tabs.create({ url, active:true, ...(Number.isInteger(windowId) ? { windowId } : {}) });
+    const key = incognito + url, reservation = {id:tab.id, time:Date.now()};
+    opening.set(key, reservation);
+    setTimeout(() => { if (opening.get(key) === reservation) opening.delete(key); }, 10000);
   }
   return tab;
+}
+
+export function showFolderPermission(url, incognito) {
+  return lock(url, () => showTab(url, incognito, undefined, opening.get(incognito + url)?.id, true));
 }
 
 // Call while holding the queue lock so recovery cannot overwrite a new export.

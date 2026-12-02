@@ -129,11 +129,11 @@ export async function testSaveLimit({context, base, top, cdn, nextQueue, startFr
     const queued = jobs.filter((_,i) => initial.states[i].phase === 'saveQueued');
     assert.equal(queued.length,8);
     await index.locator('#list-filters [data-filter="queued"]').click();
-    await until(async () => await index.locator('#list .phase').filter({hasText:'書き出し待ち'}).count() === 8,'eight waiting labels in the list');
+    await until(async () => await index.locator('#list .phase').filter({hasText:'自動保存の順番待ち'}).count() === 8,'eight waiting labels in the list');
     assert.equal(await index.locator('#list li').count(),8,'jobs waiting for disk do not count as active writers');
     await index.locator('#list-filters [data-filter="all"]').click();
-    await hlsSource.waitForFunction(() => document.title.startsWith('書き出し待ち'));
-    await expectTabIcon(tabId,'waiting');
+    await hlsSource.waitForFunction(() => document.title.startsWith('自動保存の順番待ち'));
+    await expectTabIcon(tabId,'queued');
     const rowFor = job => index.locator('#list li[data-id="' + job.id + '"]');
 
     const canceled = queued[0];

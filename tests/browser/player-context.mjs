@@ -4,7 +4,7 @@ import { serveArchive637, testAutoGap637 } from './automatic-gaps.mjs';
 import { testMergeFailure, testMissingAudio } from './merge-failure.mjs';
 import { testModuleUpdate } from './module-update.mjs';
 import { testDetectionNavigation, testQueueDeparture, testReadyQueueNavigation, testStaleSelection } from './navigation.mjs';
-import { testSourcePanelReload, testSourcePanelConnection } from './source-panel.mjs';
+import { testSourceFolderPermission, testSourcePanelReload, testSourcePanelConnection } from './source-panel.mjs';
 import { serveTsFixture, testTsFallback, tsCases } from './ts-fallback.mjs';
 import { testTsSaveRecovery, tsRecoveryCases } from './ts-save-recovery.mjs';
 import { checkSavedPair, testSavedPlayback } from './mp4-playback.mjs';
@@ -347,7 +347,7 @@ try {
     }
     throw new Error('Timed out waiting for '+description);
   }
-  const tabColors = {active:'#1767bf', writing:'#783db9', waiting:'#ffc04b', error:'#be3342', ready:'#13834d', saved:'#52627a'};
+  const tabColors = {active:'#1767bf', writing:'#783db9', queued:'#12647a', folderPermission:'#a04b00', waiting:'#ffc04b', error:'#be3342', ready:'#13834d', saved:'#52627a'};
   async function expectTabIcon(tabId, expected) {
     let url;
     try { await until(async () => {
@@ -486,7 +486,7 @@ try {
   });
   const downloadCount = () => worker.evaluate(async () => (await chrome.downloads.search({})).length);
   const cases = process.env.HLS_TEST_CASES?.split(',') || ['playback','moduleupdate','updateretry','retryengine','retrychoice','retrysavehandoff','retryadmission','retrycancelsave','listprogress','listfilters','directinline','directpermission','slowpanel','cleanupretry','queuerecovery','fragmentcheck','segment403','gapauto637','missingtrack','shortsound',...qualityModes,...damagedModes,'listlive','listfiles','listowner','listnative','listcapture','savelimit','wildcard','exact','private','framed','framedlegacy','parallel','latefolder','repeatname','nativefilename','observedfilename','cancelpicker','singlelive','partialicon','liveoverlap','framedoff','topplayer','livestopinline','off','denied','frameddenied','ownerclosed','manual','live','publicframed', ...midTransfer,'preset','fileintegrity','nativefirst','folderpresets',
-    'detectroute','stalechoice','queueleave','queueclose','queuereload','readyroute','folderreply','folderpermissionscope',...lostReplyCases,'pickerabort','stalecontrols','directbody','emptysource','capturebefore','capturewaiting','captureresume','captureswitch',...tsCases,...tsRecoveryCases,'audioratechecks','probebegin','probefetch','probequeue','probecommit','probeorphan','browsercompletion','startunsent','startack','startunavailable','panelconnection','panelreload'];
+    'detectroute','stalechoice','queueleave','queueclose','queuereload','readyroute','folderreply','folderpermissionscope','sourcefoldergrant',...lostReplyCases,'pickerabort','stalecontrols','directbody','emptysource','capturebefore','capturewaiting','captureresume','captureswitch',...tsCases,...tsRecoveryCases,'audioratechecks','probebegin','probefetch','probequeue','probecommit','probeorphan','browsercompletion','startunsent','startack','startunavailable','panelconnection','panelreload'];
   for (const mode of cases) {
     if (mode === 'playback') { await testSavedPlayback(context,base); continue; }
     if (mode === 'audioratechecks') { await testAudioRate(context,base); continue; }
@@ -597,6 +597,11 @@ try {
     }
     if (mode === 'folderpermissionscope') {
       await testFolderPermissionScope({context,base,top,worker,nextQueue,until,bytes:Buffer.concat([source.video.init,source.video.media])});
+      continue;
+    }
+    if (mode === 'sourcefoldergrant') {
+      await testSourceFolderPermission({context,base,top,worker,startFromToolbar,panelView,clickPanel,expectTabIcon,until,
+        bytes:Buffer.concat([source.video.init,source.video.media])});
       continue;
     }
     if (mode === 'folderpresets') {
