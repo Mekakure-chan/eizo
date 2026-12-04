@@ -31,6 +31,15 @@ export function precedingCadence(events) {
   return {ticks,measuredTwice};
 }
 
+// mux.js has to estimate the final video sample before the next TS is read.
+// Replace that estimate while its sample table is still in memory.
+export function setBoundaryDuration(events, estimated, measured) {
+  const table = videoSampleTable(events);
+  if (!table || table.getUint32(table.byteLength-16) !== estimated) return false;
+  table.setUint32(table.byteLength-16,measured);
+  return true;
+}
+
 // Queues opened in 1.6.31 request just the independently confirmed duration.
 export function precedingFrameDuration(events) {
   const cadence = precedingCadence(events);

@@ -295,23 +295,23 @@ test('a copied sample duration cannot establish the frame rate at a variable-rat
   } finally { input.dispose(); }
 });
 
-test('cutting a continuous TS between keyframes never replays earlier pictures or moves their audio',async () => {
-  const saved = async blocks => {
-    const bytes = await indexedMovie(blocks,1.5);
-    const input = new Input({formats:[MP4],source:new BlobSource(new Blob([bytes]))});
-    try {
-      const tracks = {};
-      for (const track of await input.getTracks()) {
-        tracks[track.type] = [];
-        for await (const p of new EncodedPacketSink(track).packets()) {
-          tracks[track.type].push([p.timestamp,p.type,Buffer.from(p.data).toString('hex')]);
-        }
+async function savedPackets(bytes) {
+  const input = new Input({formats:[MP4],source:new BlobSource(new Blob([bytes]))});
+  try {
+    const tracks = {};
+    for (const track of await input.getTracks()) {
+      tracks[track.type] = [];
+      for await (const p of new EncodedPacketSink(track).packets()) {
+        tracks[track.type].push([p.timestamp,p.duration,p.type,Buffer.from(p.data).toString('hex')]);
       }
-      return tracks;
-    } finally { input.dispose(); }
-  };
-  const reference = await saved([ts]);
-  const split = await saved([ts.subarray(0,3572),ts.subarray(3572,5640),ts.subarray(5640)]);
+    }
+    return tracks;
+  } finally { input.dispose(); }
+}
+
+test('cutting a continuous TS between keyframes never replays earlier pictures or moves their audio',async () => {
+  const reference = await savedPackets(await indexedMovie([ts],1.5));
+  const split = await savedPackets(await indexedMovie([ts.subarray(0,3572),ts.subarray(3572,5640),ts.subarray(5640)],1.5));
   for (const [kind,count] of [['video',15],['audio',71]]) {
     assert.equal(split[kind].length,count,kind+' packet count');
     assert.deepEqual(split[kind],reference[kind],kind+' packet contents and playback times');
@@ -345,6 +345,35 @@ test('a seekable TS export indexes both tracks at the same media ranges before t
     target += bytes.readUInt32BE(entry);
   }
   assert.equal(target,bytes.length);
+});
+
+test('a held video frame across an HLS cut keeps its measured duration, following pictures and both seek indexes',async () => {
+  for (const boundary of [2632,3572]) { // Cuts before a keyframe and before a dependent picture.
+    const held = shiftTimestamps(ts,4500);
+    for (let at=0; at<ts.length; at+=188) {
+      const pid = (ts[at+1]&31)*256+ts[at+2];
+      if (pid !== 256 || at < boundary) held.set(ts.subarray(at,at+188),at);
+    }
+    const reference = await indexedMovie([held],1.55);
+    const output = await indexedMovie([held.subarray(0,boundary),held.subarray(boundary)],1.55);
+    assert.equal(muxjs.probe.findBox(output,['sidx']).length,2,'picture and sound are indexed');
+    assert.deepEqual(await savedPackets(output),await savedPackets(reference),'all video and audio packets at cut '+boundary);
+  }
+});
+
+test('a transport discontinuity or a large clock jump cannot stretch the last picture of the previous segment',async () => {
+  const boundary = ends[0];
+  for (const [ticks,breakCounter] of [[4500,true],[180000,false]]) {
+    const cut = ts.subarray(boundary);
+    const next = shiftTimestamps(cut,ticks);
+    for (let at=0; at<cut.length; at+=188) {
+      if (((cut[at+1]&31)*256+cut[at+2]) !== 256) next.set(cut.subarray(at,at+188),at);
+      else if (breakCounter) next[at+3] = (cut[at+3]&240) | ((cut[at+3]+1)&15);
+    }
+    const output = await indexedMovie([ts.subarray(0,boundary),next],0);
+    const {video} = await savedPackets(output);
+    assert.equal(video[4][1],.1,'keep the original estimate when there is no credible next timestamp');
+  }
 });
 
 test('every video seek range starts with a real keyframe when TS boundaries split a GOP',async () => {

@@ -4876,7 +4876,7 @@
    * forms of the individual transport stream packets.
    */
 
-  _TransportParseStream = function TransportParseStream() {
+  _TransportParseStream = function TransportParseStream(archiveVideo) {
     var parsePsi, parsePat, parsePmt, self;
 
     _TransportParseStream.prototype.init.call(this);
@@ -5020,6 +5020,21 @@
       // set the appropriate stream type
       if (result.pid === this.programMapTable.video) {
         result.streamType = streamTypes.H264_STREAM_TYPE;
+        if (archiveVideo) {
+          var discontinuity = (packet[3] & 32) && packet[4] && (packet[5] & 128);
+          if ((packet[3] & 16) && offset < packet.length) {
+            var counter = packet[3] & 15;
+            var follows = result.pid === archiveVideo.pid && counter === ((archiveVideo.counter + 1) & 15);
+            archiveVideo.contiguous = follows && (archiveVideo.first || archiveVideo.contiguous);
+            archiveVideo.first = false;
+            archiveVideo.pid = result.pid;
+            archiveVideo.counter = counter;
+          }
+          if (discontinuity || (packet[1] & 128)) {
+            archiveVideo.contiguous = false;
+            archiveVideo.pid = null;
+          }
+        }
       } else if (result.pid === this.programMapTable.audio) {
         result.streamType = streamTypes.ADTS_STREAM_TYPE;
       } else {
@@ -6645,7 +6660,7 @@
    *        in the source; false to adjust the first segment to start at 0.
    */
 
-  _VideoSegmentStream = function VideoSegmentStream(track, options) {
+  _VideoSegmentStream = function VideoSegmentStream(track, options, archiveVideo) {
     var sequenceNumber,
         nalUnits = [],
         gopsToAlignWith = [],
@@ -6742,16 +6757,25 @@
       // #1 is far prefereable over #2 which can cause "stuttering" but
       // requires more things to be just right.
 
-      if (!gops[0][0].keyFrame) {
-        // Search for a gop for fusion from our gopCache
-        // An archived MP4 already contains the preceding pictures. MSE can
-        // replace an overlapping GOP on append, but a file would replay it.
+      var continuesArchive = false;
+      if (options.continuousArchive) {
         var prior = this.gopCache_[0];
         var lastFrame = prior && prior.gop[prior.gop.length - 1];
-        var continuesArchive = options.continuousArchive && lastFrame &&
-          lastFrame.duration > 0 && Math.abs(frames[0].dts - lastFrame.dts - lastFrame.duration) <= 1 &&
+        var step = lastFrame && frames[0].dts - lastFrame.dts;
+        // Only the next picture measures the previous picture's decode duration.
+        // Continuous transport counters corroborate variable cadence. Avoid
+        // filling an unexplained multi-second clock jump with a frozen picture.
+        continuesArchive = lastFrame && lastFrame.duration > 0 && step > 0 &&
+          (Math.abs(step - lastFrame.duration) <= 1 ||
+           (archiveVideo && archiveVideo.contiguous && step <= Math.max(90000, lastFrame.duration))) &&
           track.pps && prior.pps && arrayEquals(track.pps[0], prior.pps[0]) &&
           track.sps && prior.sps && arrayEquals(track.sps[0], prior.sps[0]);
+        if (continuesArchive && step !== lastFrame.duration && options.onArchiveVideoDuration) {
+          options.onArchiveVideoDuration(lastFrame.duration, step);
+        }
+      }
+      if (!gops[0][0].keyFrame) {
+        // An archived file already contains the preceding GOP.
         gopForFusion = !options.continuousArchive && this.getGopForFusion_(nalUnits[0], track);
 
         if (gopForFusion) {
@@ -7329,12 +7353,13 @@
 
     this.setupTsPipeline = function () {
       var pipeline = {};
+      var archiveVideo = options.continuousArchive ? {first:true} : null;
       this.transmuxPipeline_ = pipeline;
       pipeline.type = 'ts';
       pipeline.metadataStream = new m2ts_1.MetadataStream(); // set up the parsing pipeline
 
       pipeline.packetStream = new m2ts_1.TransportPacketStream();
-      pipeline.parseStream = new m2ts_1.TransportParseStream();
+      pipeline.parseStream = new m2ts_1.TransportParseStream(archiveVideo);
       pipeline.elementaryStream = new m2ts_1.ElementaryStream();
       pipeline.timestampRolloverStream = new m2ts_1.TimestampRolloverStream();
       pipeline.adtsStream = new adts();
@@ -7344,6 +7369,11 @@
       pipeline.headOfPipeline = pipeline.packetStream; // disassemble MPEG2-TS packets into elementary streams
 
       pipeline.packetStream.pipe(pipeline.parseStream).pipe(pipeline.elementaryStream).pipe(pipeline.timestampRolloverStream); // !!THIS ORDER IS IMPORTANT!!
+      if (archiveVideo) pipeline.parseStream.on('done', function () {
+        if (archiveVideo.first) archiveVideo.pid = null;
+        archiveVideo.first = true;
+        archiveVideo.contiguous = false;
+      });
       // demux the streams
 
       pipeline.timestampRolloverStream.pipe(pipeline.h264Stream);
@@ -7370,7 +7400,7 @@
 
           if (videoTrack && !pipeline.videoSegmentStream) {
             pipeline.coalesceStream.numberOfTracks++;
-            pipeline.videoSegmentStream = new _VideoSegmentStream(videoTrack, options);
+            pipeline.videoSegmentStream = new _VideoSegmentStream(videoTrack, options, archiveVideo);
             pipeline.videoSegmentStream.on('log', self.getLogTrigger_('videoSegmentStream'));
             pipeline.videoSegmentStream.on('timelineStartInfo', function (timelineStartInfo) {
               // When video emits timelineStartInfo data after a flush, we forward that

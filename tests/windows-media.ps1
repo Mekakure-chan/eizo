@@ -1,5 +1,5 @@
 #Requires -PSEdition Desktop
-param([Parameter(Mandatory=$true)][string]$ToolsDirectory)
+param([Parameter(Mandatory=$true)][string]$ToolsDirectory, [string]$LavDirectory)
 $ErrorActionPreference = 'Stop'
 $project = (Get-Item -LiteralPath $PSScriptRoot).Parent.FullName
 $fixtures = Join-Path $PSScriptRoot 'fixtures'
@@ -55,6 +55,8 @@ try {
     Check-Movie 'silent-outro' (Join-Path $fixtures 'short-muxed-audio.mp4') 1.5 $true $true
     if ($failures.Count) { throw ('Unexpected native results: ' + ($failures -join ', ')) }
     Write-Output '8 native media checks passed'
+    & node (Join-Path $PSScriptRoot 'windows-playback.mjs') $tools $scratch $LavDirectory
+    if ($LASTEXITCODE) { throw 'Saved MP4 playback check failed' }
 } finally {
     $owned = (Resolve-Path -LiteralPath $scratch).Path
     if ([IO.Path]::GetDirectoryName($owned) -eq $tempBase -and [IO.Path]::GetFileName($owned) -match '^eizo-media-test-[a-f0-9]{32}$') {

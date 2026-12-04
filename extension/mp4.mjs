@@ -3,7 +3,7 @@ import { TrackTime } from './mp4-track-time.mjs';
 import { Mp4MergeError } from './mp4-merge-error.mjs';
 import { TsDescriptions } from './mp4-descriptions.mjs';
 import { indexCapacity, PendingFragment, seekRanges, segmentIndexes } from './mp4-index.mjs';
-import * as tail from './ts-tail.mjs';
+import {precedingCadence, repairFinalFrame, setBoundaryDuration} from './ts-tail.mjs';
 
 // Keep the public names used by already shipped queues.
 export { Mp4MergeError, classifyMergeError } from './mp4-merge-error.mjs';
@@ -33,20 +33,26 @@ function finalizeHeader(bytes, seconds, find, delays) {
 
 // mux.js reports both clocks in 90 kHz ticks, even when the AAC track uses a different timescale.
 function tsTimeline(muxer) {
-  const timing = new Map(), tracks = new Map();
+  const tracks = new Map();
+  let current = new Map();
   let offset = 0, elapsed = 0, origin;
   for (const kind of ['video', 'audio']) {
-    muxer.on(kind + 'SegmentTimingInfo', value => timing.set(kind, value));
+    muxer.on(kind + 'SegmentTimingInfo', value => current.set(kind, value));
   }
   return {
-    repairTail(events, cadence, seconds) {
+    collect() {
+      const timing = current;
+      current = new Map();
+      return timing;
+    },
+    repairTail(timing, events, cadence, seconds) {
       const video = timing.get('video'), previous = tracks.get('video');
       if (!video || !previous || !cadence?.ticks) return;
       // A short preceding segment can still be corroborated across its boundary.
       if (!cadence.measuredTwice && Math.abs(video.start.dts+offset-previous.end) > 1) return;
-      tail.repairFinalFrame(video,events,cadence.ticks,seconds);
+      repairFinalFrame(video,events,cadence.ticks,seconds);
     },
-    advance(part, audio) {
+    advance(timing, part, audio) {
       if (!timing.size) throw new Mp4MergeError(part + 'の再生時刻を読み取れませんでした。');
       const sound = timing.get('audio');
       if (sound && audio?.varies) {
@@ -92,7 +98,6 @@ function tsTimeline(muxer) {
         tracks.set(kind,track);
       }
       elapsed += (primary.end.dts - primary.start.dts) / 90000;
-      timing.clear();
       return {offset, audioStart:sound && sound.start.dts + offset, audioEnd:sound && sound.end.dts + offset};
     },
     verify(duration) {
@@ -128,8 +133,12 @@ class AudioFormatChange extends Mp4MergeError {}
 
 async function* tsSegments(file, ends, duration, signal, {audioOnly=false,finalPartDuration=0,checkPrefix=false} = {}) {
   const {Transmuxer} = globalThis.muxjs;
-  let events = [], audio, emitted = false;
-  const muxer = new Transmuxer({remux:true,keepOriginalTimestamps:false,continuousArchive:true,onAudioFrames(frames,track) {
+  let events = [], audio, emitted = false, pending;
+  const muxer = new Transmuxer({remux:true,keepOriginalTimestamps:false,continuousArchive:true,onArchiveVideoDuration(estimated, measured) {
+    const video = pending?.timing.get('video');
+    if (!video || (pending.events.length && !setBoundaryDuration(pending.events,estimated,measured))) return;
+    video.end = {...video.end,dts:video.end.dts+measured-estimated,pts:video.end.pts+measured-estimated};
+  },onAudioFrames(frames,track) {
     const first = frames.find(frame => frame.samplerate) || track;
     const rate = first.samplerate, channels = first.channelcount, profile = first.audioobjecttype;
     const different = frames.find(frame => frame.samplerate && (frame.samplerate !== rate ||
@@ -139,6 +148,20 @@ async function* tsSegments(file, ends, duration, signal, {audioOnly=false,finalP
   }});
   const timeline = tsTimeline(muxer);
   let consumed = 0, segment = 0, cadence;
+  function finish(previous) {
+    const {segment,part,timing,events,audio} = previous;
+    const final = segment === ends.length-1;
+    if (final && cadence) timeline.repairTail(timing,events,cadence,finalPartDuration);
+    try {
+      return {segment,part,events,audio,clock:timeline.advance(timing,part,audio)};
+    } catch (error) {
+      if (final && error instanceof InvalidSegmentDuration) {
+        if (checkPrefix) timeline.verify(duration-finalPartDuration);
+        error.finalSegment = true;
+      }
+      throw error;
+    }
+  }
   muxer.on('data',event => {
     if (event.data?.length) emitted = true;
     if (!audioOnly || (finalPartDuration > 0 && segment >= ends.length-2)) events.push(event);
@@ -161,21 +184,12 @@ async function* tsSegments(file, ends, duration, signal, {audioOnly=false,finalP
         const part = (segment+1)+'/'+ends.length+' 区間目';
         muxer.flush();
         if (!emitted) throw new Mp4MergeError(part + 'から映像も音声も読み取れませんでした。');
-        const final = segment === ends.length-1;
+        // Wait one boundary for the next actual DTS before writing this segment.
+        if (pending) yield finish(pending);
         if (finalPartDuration > 0 && segment === ends.length-2) {
-          cadence = tail.precedingCadence ? tail.precedingCadence(events) : {ticks:tail.precedingFrameDuration(events)};
+          cadence = precedingCadence(events);
         }
-        if (final && cadence) timeline.repairTail(events,cadence,finalPartDuration);
-        let clock;
-        try { clock = timeline.advance(part,audio); }
-        catch (error) {
-          if (final && error instanceof InvalidSegmentDuration) {
-            if (checkPrefix) timeline.verify(duration-finalPartDuration);
-            error.finalSegment = true;
-          }
-          throw error;
-        }
-        yield {segment,part,events,audio,clock};
+        pending = {segment,part,timing:timeline.collect(),events,audio};
         events = [];
         emitted = false;
         audio = undefined;
@@ -184,6 +198,7 @@ async function* tsSegments(file, ends, duration, signal, {audioOnly=false,finalP
     }
     signal.throwIfAborted();
     if (segment !== ends.length) throw boundaryError();
+    if (pending) yield finish(pending);
     timeline.verify(duration);
   } finally {
     await reader.cancel().catch(() => {});
