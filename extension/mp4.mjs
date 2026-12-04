@@ -2,7 +2,7 @@ import { writeMediaBlocks } from './media.mjs';
 import { TrackTime } from './mp4-track-time.mjs';
 import { Mp4MergeError } from './mp4-merge-error.mjs';
 import { TsDescriptions } from './mp4-descriptions.mjs';
-import { trackFragments } from './mp4-fragments.mjs';
+import { indexCapacity, PendingFragment, seekRanges, segmentIndexes } from './mp4-index.mjs';
 import * as tail from './ts-tail.mjs';
 
 // Keep the public names used by already shipped queues.
@@ -92,10 +92,8 @@ function tsTimeline(muxer) {
         tracks.set(kind,track);
       }
       elapsed += (primary.end.dts - primary.start.dts) / 90000;
-      const start = Math.round(primary.start.pts + offset);
       timing.clear();
-      return {offset, start, end:start + Math.round(primary.end.dts - primary.start.dts),
-        audioStart:sound && sound.start.dts + offset, audioEnd:sound && sound.end.dts + offset};
+      return {offset, audioStart:sound && sound.start.dts + offset, audioEnd:sound && sound.end.dts + offset};
     },
     verify(duration) {
       for (const [kind, track] of tracks) {
@@ -103,31 +101,6 @@ function tsTimeline(muxer) {
       }
     }
   };
-}
-
-// One ISO segment-index entry per HLS segment. Reserve only its header on disk;
-// the compressed payload is written once, even for a multi-gigabyte movie.
-function segmentIndex(trackId, entries) {
-  const data = new Uint8Array(40 + 12 * entries.length), view = new DataView(data.buffer);
-  view.setUint32(0, data.length);
-  data.set([0x73,0x69,0x64,0x78,1],4); // sidx, version 1
-  view.setUint32(12,trackId);
-  view.setUint32(16,90000);
-  view.setUint16(38,entries.length);
-  for (const [i, entry] of entries.entries()) {
-    const duration = (entries[i+1]?.start ?? entry.end) - entry.start;
-    if (entry.start < 0 || duration <= 0 || duration > 0xffffffff || !entry.size || entry.size > 0x7fffffff) {
-      // Unrepresentable ranges may still be valid MP4 fragments. Never publish a misleading index.
-      data.set([0x66,0x72,0x65,0x65],4); // free
-      return data;
-    }
-    const at = 40 + 12 * i;
-    view.setUint32(at,entry.size);
-    view.setUint32(at+4,duration);
-    // Leave SAP type unspecified: not every input GOP is independently decodable.
-  }
-  view.setBigUint64(20,BigInt(entries[0].start));
-  return data;
 }
 
 function updateFragments(data, tracks, ticks, find, part, delays) {
@@ -156,7 +129,7 @@ class AudioFormatChange extends Mp4MergeError {}
 async function* tsSegments(file, ends, duration, signal, {audioOnly=false,finalPartDuration=0,checkPrefix=false} = {}) {
   const {Transmuxer} = globalThis.muxjs;
   let events = [], audio, emitted = false;
-  const muxer = new Transmuxer({remux:true,keepOriginalTimestamps:false,onAudioFrames(frames,track) {
+  const muxer = new Transmuxer({remux:true,keepOriginalTimestamps:false,continuousArchive:true,onAudioFrames(frames,track) {
     const first = frames.find(frame => frame.samplerate) || track;
     const rate = first.samplerate, channels = first.channelcount, profile = first.audioobjecttype;
     const different = frames.find(frame => frame.samplerate && (frame.samplerate !== rate ||
@@ -247,9 +220,16 @@ export async function prepareTsArchive(file, result, signal) {
 
 async function writeTsMovie(file, ends, duration, writer, signal, progress, normalizer, finalPartDuration) {
   const {probe} = globalThis.muxjs;
-  let outputPosition = 0, indexPosition, groupLength, indexTrack, firstAudio;
+  let outputPosition = 0, indexPosition, groupLength, groupEnd = 0, sequence = 1, indexTrack, firstAudio;
   const indexed = typeof writer.seek === 'function', entries = [];
   const delays = new Map(), descriptions = new TsDescriptions(probe,indexed,ends.length,delays);
+  const pending = new PendingFragment();
+  async function flushFragment() {
+    const fragment = pending.take(sequence++);
+    for (const piece of fragment.pieces) await writeMediaBlocks(piece,writer,signal);
+    outputPosition += fragment.size;
+    entries.push({size:fragment.size,times:fragment.times,accessible:fragment.accessible});
+  }
   for await (const {segment,part,events,audio,clock} of tsSegments(file,ends,duration,signal,{finalPartDuration})) {
     if (audio && !normalizer) {
       firstAudio ??= {rate:audio.rate,channels:audio.channels,profile:audio.profile};
@@ -259,7 +239,8 @@ async function writeTsMovie(file, ends, duration, writer, signal, progress, norm
           ' → ' + describe(audio.changedRate ?? audio.rate,audio.changedChannels ?? audio.channels) + '）。');
       }
     }
-    let segmentSize = 0;
+    const media = [];
+    let tracks;
     for (const event of events) {
       let normalizedAudio = [];
       if (!['combined', 'video', 'audio'].includes(event.type) || !event.data?.length) throw new Mp4MergeError(part + 'のトラックをMP4に書き出せませんでした。');
@@ -270,7 +251,7 @@ async function writeTsMovie(file, ends, duration, writer, signal, progress, norm
         event.initSegment = normalized.init;
         normalizedAudio = normalized.audio;
       }
-      const tracks = descriptions.read(event.initSegment,part);
+      tracks = descriptions.read(event.initSegment,part);
       if (!outputPosition) {
         outputPosition = descriptions.capacity;
         indexTrack = (tracks.find(track => track.type === 'video') || tracks[0]).outputId;
@@ -280,38 +261,34 @@ async function writeTsMovie(file, ends, duration, writer, signal, progress, norm
           await writeMediaBlocks(header,writer,signal);
         }
       }
-      if (indexed && !entries.length && !segmentSize) {
-        groupLength = Math.min(0xffff, ends.length - segment);
-        indexPosition = outputPosition;
-        outputPosition += 40 + 12 * groupLength;
-        await writer.seek(outputPosition);
-      }
-      const primary = tracks.find(track => track.outputId === indexTrack);
-      if (indexed && !normalizer && event.type === 'combined' && primary) {
-        const fragments = trackFragments(event.data,probe.findBox);
-        if (fragments[0]?.id !== primary.id) {
-          pieces = [...fragments.filter(f => f.id === primary.id),...fragments.filter(f => f.id !== primary.id)].map(f => f.bytes);
-        }
-      }
       if (clock.offset || delays.size || tracks.some(track => track.description !== 1 || track.outputId !== track.id)) {
         for (const piece of pieces) updateFragments(piece, tracks, clock.offset, probe.findBox, part,delays);
         if (normalizedAudio.length) updateFragments(normalizedAudio[0],tracks,0,probe.findBox,part,delays);
       }
-      signal.throwIfAborted();
-      // sidx references video when present. Put its moof at the indexed offset.
-      for (const piece of primary?.type === 'audio' ? [...normalizedAudio,...pieces] : [...pieces,...normalizedAudio]) {
-        await writeMediaBlocks(piece,writer,signal);
-        segmentSize += piece.length;
-      }
+      media.push(...pieces,...normalizedAudio);
     }
-    outputPosition += segmentSize;
+    signal.throwIfAborted();
     if (indexed) {
-      entries.push({size:segmentSize, start:clock.start, end:clock.end});
-      if (entries.length === groupLength) {
-        await writer.write({type:'write',position:indexPosition,data:segmentIndex(indexTrack, entries)});
+      if (segment === groupEnd) {
+        groupLength = Math.min(0xffff,ends.length-segment);
+        groupEnd = segment+groupLength;
+        indexPosition = outputPosition;
+        outputPosition += indexCapacity(groupLength);
+        await writer.seek(outputPosition);
+      }
+      for (const range of seekRanges(media,tracks,delays,probe.findBox)) {
+        if (!pending.accepts(range)) await flushFragment();
+        pending.add(range);
+      }
+      if (segment+1 === groupEnd) {
+        await flushFragment();
+        const ordered = [...tracks].sort((a,b) => Number(b.outputId === indexTrack)-Number(a.outputId === indexTrack));
+        await writer.write({type:'write',position:indexPosition,data:segmentIndexes(ordered,entries,indexCapacity(groupLength))});
         await writer.seek(outputPosition);
         entries.length = 0;
       }
+    } else {
+      for (const piece of media) await writeMediaBlocks(piece,writer,signal);
     }
     progress(ends[segment]/file.size);
   }

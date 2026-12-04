@@ -295,26 +295,98 @@ test('a copied sample duration cannot establish the frame rate at a variable-rat
   } finally { input.dispose(); }
 });
 
-test('a seekable TS export puts an index before the payload with correct byte ranges and times', async () => {
+test('cutting a continuous TS between keyframes never replays earlier pictures or moves their audio',async () => {
+  const saved = async blocks => {
+    const bytes = await indexedMovie(blocks,1.5);
+    const input = new Input({formats:[MP4],source:new BlobSource(new Blob([bytes]))});
+    try {
+      const tracks = {};
+      for (const track of await input.getTracks()) {
+        tracks[track.type] = [];
+        for await (const p of new EncodedPacketSink(track).packets()) {
+          tracks[track.type].push([p.timestamp,p.type,Buffer.from(p.data).toString('hex')]);
+        }
+      }
+      return tracks;
+    } finally { input.dispose(); }
+  };
+  const reference = await saved([ts]);
+  const split = await saved([ts.subarray(0,3572),ts.subarray(3572,5640),ts.subarray(5640)]);
+  for (const [kind,count] of [['video',15],['audio',71]]) {
+    assert.equal(split[kind].length,count,kind+' packet count');
+    assert.deepEqual(split[kind],reference[kind],kind+' packet contents and playback times');
+  }
+});
+
+test('a seekable TS export indexes both tracks at the same media ranges before the payload', async () => {
   const bytes = await indexedMovie([ts.subarray(0,ends[0]),ts.subarray(ends[0],ends[1]),ts.subarray(ends[1])],1.5);
   const start = bytes.indexOf('sidx') - 4;
   assert.ok(start > 0 && start < bytes.indexOf('mdat'), 'players can read the seek table in the initial range');
   assert.equal(bytes[start+8],1);
   assert.equal(bytes.readUInt32BE(start+16),90000);
   assert.equal(bytes.readBigUInt64BE(start+20),0n);
-  assert.equal(bytes.readBigUInt64BE(start+28),0n);
+  const indexes = muxjs.probe.findBox(bytes,['sidx']);
+  assert.equal(indexes.length,2,'both picture and sound need a seek index');
+  const audio = indexes[1].byteOffset - bytes.byteOffset - 8;
+  assert.notEqual(bytes.readUInt32BE(start+12),bytes.readUInt32BE(audio+12));
+  assert.equal(bytes.readUInt32BE(audio+16),48000);
+  assert.equal(bytes.readBigUInt64BE(start+28),BigInt(bytes.readUInt32BE(audio)));
+  assert.equal(bytes.readBigUInt64BE(audio+28),0n);
   assert.equal(bytes.readUInt16BE(start+38),3);
-  let target = start + bytes.readUInt32BE(start);
+  let target = audio + bytes.readUInt32BE(audio);
   for (let i=0; i<3; i++) {
     assert.equal(bytes.toString('ascii',target+4,target+8),'moof');
     const fragment = bytes.subarray(target,target+bytes.readUInt32BE(target));
-    const [tfhd] = muxjs.probe.findBox(fragment,['moof','traf','tfhd']);
-    assert.equal(new DataView(tfhd.buffer,tfhd.byteOffset).getUint32(4),bytes.readUInt32BE(start+12),'the seek target must begin with the indexed track');
+    const ids = Array.from(muxjs.probe.findBox(fragment,['moof','traf','tfhd']),h => new DataView(h.buffer,h.byteOffset).getUint32(4));
+    assert.deepEqual(ids,[bytes.readUInt32BE(start+12),bytes.readUInt32BE(audio+12)]);
     const entry = start+40+12*i;
     assert.equal(bytes.readUInt32BE(entry+4),45000);
+    assert.equal(bytes.readUInt32BE(entry),bytes.readUInt32BE(audio+40+12*i));
     target += bytes.readUInt32BE(entry);
   }
   assert.equal(target,bytes.length);
+});
+
+test('every video seek range starts with a real keyframe when TS boundaries split a GOP',async () => {
+  const bytes = await indexedMovie([ts.subarray(0,3572),ts.subarray(3572,5640),ts.subarray(5640)],1.5);
+  const [index] = muxjs.probe.findBox(bytes,['sidx']);
+  const sidx = Buffer.from(index.buffer,index.byteOffset,index.length);
+  const count = sidx.readUInt16BE(30);
+  assert.equal(count,2,'the last TS continues the preceding seek range');
+  let pos = index.byteOffset-bytes.byteOffset+index.length+Number(sidx.readBigUInt64BE(20));
+  const starts = [];
+  for (let i=0; i<count; i++) {
+    const moof = bytes.subarray(pos,pos+bytes.readUInt32BE(pos));
+    const [traf] = muxjs.probe.findBox(moof,['moof','traf']);
+    const [run] = muxjs.probe.findBox(traf,['trun']), [base] = muxjs.probe.findBox(traf,['tfdt']);
+    assert.equal(new DataView(run.buffer,run.byteOffset).getUint32(20)&0x03010000,0x02000000);
+    starts.push(Number(new DataView(base.buffer,base.byteOffset).getBigUint64(4)));
+    const next = pos+sidx.readUInt32BE(32+12*i);
+    assert.equal(muxjs.probe.findBox(bytes.subarray(pos,next),['moof']).length,1,
+      'a seek must read every frame until the next index entry');
+    pos = next;
+  }
+  assert.deepEqual(starts,[0,90000]);
+  assert.equal(pos,bytes.length);
+});
+
+test('an AAC clock gap smaller than a packet preserves sample times and the seek indexes',async () => {
+  const shifted = shiftTimestamps(ts,900);
+  for (let i=0; i<ts.length; i+=188) {
+    const pid = (ts[i+1]&31)*256+ts[i+2];
+    if (pid !== 257 || i < 3572) shifted.set(ts.subarray(i,i+188),i);
+  }
+  const bytes = await indexedMovie([shifted.subarray(0,3572),shifted.subarray(3572,5640),shifted.subarray(5640)],1.5);
+  assert.equal(muxjs.probe.findBox(bytes,['sidx']).length,2);
+  const input = new Input({formats:[MP4],source:new BlobSource(new Blob([bytes]))});
+  try {
+    const times = [];
+    for await (const packet of new EncodedPacketSink(await input.getPrimaryAudioTrack()).packets()) times.push(packet.timestamp);
+    assert.equal(times.length,71);
+    for (const [i,time] of times.entries()) {
+      assert.ok(Math.abs(time-(i*1024/48000+(i < 24 ? 0 : .01))) <= 1/48000);
+    }
+  } finally { input.dispose(); }
 });
 
 test('a resolution switch at segment six keeps every sample and selects the correct description when the old size returns', async () => {

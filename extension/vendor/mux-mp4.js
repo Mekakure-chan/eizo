@@ -6744,7 +6744,15 @@
 
       if (!gops[0][0].keyFrame) {
         // Search for a gop for fusion from our gopCache
-        gopForFusion = this.getGopForFusion_(nalUnits[0], track);
+        // An archived MP4 already contains the preceding pictures. MSE can
+        // replace an overlapping GOP on append, but a file would replay it.
+        var prior = this.gopCache_[0];
+        var lastFrame = prior && prior.gop[prior.gop.length - 1];
+        var continuesArchive = options.continuousArchive && lastFrame &&
+          lastFrame.duration > 0 && Math.abs(frames[0].dts - lastFrame.dts - lastFrame.duration) <= 1 &&
+          track.pps && prior.pps && arrayEquals(track.pps[0], prior.pps[0]) &&
+          track.sps && prior.sps && arrayEquals(track.sps[0], prior.sps[0]);
+        gopForFusion = !options.continuousArchive && this.getGopForFusion_(nalUnits[0], track);
 
         if (gopForFusion) {
           // in order to provide more accurate timing information about the segment, save
@@ -6758,7 +6766,7 @@
           gops.pts = gopForFusion.pts;
           gops.dts = gopForFusion.dts;
           gops.duration += gopForFusion.duration;
-        } else {
+        } else if (!continuesArchive) {
           // If we didn't find a candidate gop fall back to keyframe-pulling
           gops = frameUtils.extendFirstKeyFrame(gops);
         }
