@@ -8,7 +8,7 @@ import { testDetectionNavigation, testQueueDeparture, testReadyQueueNavigation, 
 import { testSourceFolderPermission, testSourcePanelReload, testSourcePanelConnection } from './source-panel.mjs';
 import { serveTsFixture, testTsFallback, tsCases } from './ts-fallback.mjs';
 import { testTsSaveRecovery, tsRecoveryCases } from './ts-save-recovery.mjs';
-import { checkSavedPair, testSavedPlayback } from './mp4-playback.mjs';
+import { checkSavedPair, testSavedPlayback, testSilentIntervalPlayback } from './mp4-playback.mjs';
 import { testAudioRate } from './ts-audio-rate.mjs';
 import { testUpdateRetry } from './update-retry.mjs';
 import { testRetryRecovery } from './retry-recovery.mjs';
@@ -497,10 +497,14 @@ try {
   });
   const downloadCount = () => worker.evaluate(async () => (await chrome.downloads.search({})).length);
   const cases = process.env.HLS_TEST_CASES?.split(',') || ['playback','moduleupdate','updateretry','retryengine','retrychoice','retrysavehandoff','retryadmission','retrycancelsave','listprogress','listfilters','directinline','directpermission','slowpanel','cleanupretry','queuerecovery','fragmentcheck','segment403','gapauto637','missingtrack','shortsound',...qualityModes,...damagedModes,'listlive','listfiles','listowner','listnative','listcapture','savelimit','wildcard','exact','private','framed','framedlegacy','parallel','latefolder','repeatname','nativefilename','observedfilename','cancelpicker','singlelive','partialicon','liveoverlap','framedoff','topplayer','livestopinline','off','denied','frameddenied','ownerclosed','manual','live','publicframed', ...midTransfer,'preset','fileintegrity','nativefirst','folderpresets',
-    'detectroute','stalechoice','queueleave','queueclose','queuereload','readyroute','folderreply','folderpermissionscope','sourcefoldergrant',...lostReplyCases,'pickerabort','stalecontrols','directbody','emptysource','capturebefore','capturewaiting','captureresume','captureswitch',...tsCases,...tsRecoveryCases,'audioratechecks','probebegin','probefetch','probequeue','probecommit','probeorphan','browsercompletion','startunsent','startack','startunavailable','panelconnection','panelreload'];
+    'detectroute','stalechoice','queueleave','queueclose','queuereload','readyroute','folderreply','folderpermissionscope','sourcefoldergrant',...lostReplyCases,'pickerabort','stalecontrols','directbody','emptysource','capturebefore','capturewaiting','captureresume','captureswitch',...tsCases,...tsRecoveryCases,'audioratechecks','silentinterlude','silentstereo','probebegin','probefetch','probequeue','probecommit','probeorphan','browsercompletion','startunsent','startack','startunavailable','panelconnection','panelreload'];
   for (const mode of cases) {
     if (mode === 'playback') { await testSavedPlayback(context,base); continue; }
     if (mode === 'audioratechecks') { await testAudioRate(context,base); continue; }
+    if (mode === 'silentinterlude' || mode === 'silentstereo') {
+      await testSilentIntervalPlayback(context,base,mode === 'silentstereo' ? 2 : 1);
+      continue;
+    }
     if (mode === 'moduleupdate') { await testModuleUpdate({context,base,cdn,project,extension}); continue; }
     await worker.evaluate(seedFolderSetting);
     if (mode === 'browsercompletion') {

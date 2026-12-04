@@ -140,25 +140,69 @@ async function writeJoin(name, prepared) {
   } finally { await file.close(); prepared.dispose(); }
 }
 
-async function saveWithGap(name) {
+async function saveWithGap(name, missing, suffix = 'gap') {
   const list = await readFile(path.join(scratch,name+'.m3u8'),'utf8');
   const lengths = [...list.matchAll(/^#EXTINF:([\d.]+)/gm)].map(m=>Number(m[1]));
   const ranges = [...list.matchAll(/^#EXT-X-BYTERANGE:(\d+)@(\d+)/gm)];
+  const skipped = new Set(missing ? missing(ranges.length) : [Math.floor(ranges.length*.45)]);
   const input = await openAsBlob(path.join(scratch,name+'.ts')), slices=[], segments=[];
   let time=0, bytes=0;
   for (const [i,range] of ranges.entries()) {
     const start=time, byteStart=bytes;
     time+=lengths[i];
-    if (i!==Math.floor(ranges.length*.45)) {
+    if (!skipped.has(i)) {
       const offset=Number(range[2]), length=Number(range[1]);
       slices.push(input.slice(offset,offset+length)); bytes+=length;
     }
     segments.push({start,end:time,byteStart,byteEnd:bytes});
   }
   const prepared=await prepareGappedMp4(new Blob(slices),null,{video:{initBytes:0,segments}});
-  const result=name+'-gap.mp4';
+  const result=name+'-'+suffix+'.mp4';
   await writeJoin(result,prepared);
   return result;
+}
+
+// Look up every saved picture or audio packet in the intact reference, in order.
+// A missing reference picture can change the decoded pixels even when decoding succeeds.
+function retainedRuns(source, saved) {
+  const runs = [];
+  let next = 0;
+  for (const [i,sample] of saved.entries()) {
+    let at = next;
+    while (at < source.length && source[at].hash !== sample.hash) at++;
+    assert.ok(at < source.length,'saved sample '+i+' is absent from the original');
+    const shift = sample.time - source[at].time;
+    if (!runs.length || at !== next) runs.push({first:at,shift});
+    const run = runs.at(-1);
+    assert.ok(Math.abs(shift-run.shift) < .001,'timestamps changed inside an intact run');
+    run.last = at;
+    next = at+1;
+  }
+  return runs;
+}
+
+async function verifyEdgeCuts(name, reference) {
+  const video = await decodedFrames(reference), audio = await audioPackets(reference);
+  for (const [label,missing,count,leading,trailing] of [
+    ['first',() => [0],1,true,false],
+    ['last',n => [n-1],1,false,true],
+    ['ends',n => [0,n-1],1,true,true],
+    ['consecutive',() => [4,5,6],2,false,false],
+    ['separate-gaps',() => [2,7,12],4,false,false],
+    ['combined',n => [0,3,8,9,n-1],3,true,true]
+  ]) {
+    const file = await saveWithGap(name,missing,label);
+    const vr = retainedRuns(video,await decodedFrames(file));
+    const ar = retainedRuns(audio,await audioPackets(file));
+    assert.equal(vr.length,count,label+' video runs');
+    assert.equal(ar.length,count,label+' audio runs');
+    for (const [runs,source] of [[vr,video],[ar,audio]]) {
+      assert.equal(runs[0].first>0,leading,label+' start');
+      assert.equal(runs.at(-1).last<source.length-1,trailing,label+' end');
+    }
+    for (let i=0;i<count;i++) assert.ok(Math.abs(vr[i].shift-ar[i].shift)<.001,label+' A/V clock');
+    console.log(label,'verified every retained picture, AAC packet and A/V clock');
+  }
 }
 
 async function saveSeparate(name,reference) {
@@ -217,5 +261,6 @@ for (const [name,seconds,rate,gop] of [['vfr-short',38,30,48],['vfr-hour',3720,1
   await verifyCut(movie.reference,cut);
   if (seconds>3600) await checkColdSeeks(cut);
   await ffmpeg('-xerror','-i',cut,'-map','0:v:0','-map','0:a:0','-f','null','-');
+  if (seconds < 60) await verifyEdgeCuts(name,movie.reference);
   console.log(name,'playback check passed');
 }

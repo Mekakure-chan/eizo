@@ -178,6 +178,7 @@ async function mux(video, audio, offset, range, writer, signal, progress) {
     sound.close();
     signal.throwIfAborted();
     await output.finalize();
+    signal.throwIfAborted();
     progress(1);
     return outputEnd - range.origin;
   } catch (error) {

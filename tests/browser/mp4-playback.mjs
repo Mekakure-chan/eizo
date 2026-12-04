@@ -1,6 +1,79 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
+import {shiftTimestamps} from '../ts-changes.mjs';
 import {BlobSource, EncodedPacketSink, Input, MP4} from '../../extension/vendor/mediabunny-1.66.2.mjs';
+
+export async function testSilentIntervalPlayback(context,base,channels) {
+  // blue-video-only.ts is the video stream of blue-64x48.ts copied with its source timestamps.
+  const toneName = channels === 2 ? 'stereo-tones-44100.ts' : 'blue-64x48.ts';
+  const [tone,silent] = await Promise.all([toneName,'blue-video-only.ts'].map(name =>
+    readFile(new URL('../fixtures/'+name,import.meta.url))));
+  const parts = [null,tone,...Array(9).fill(silent),tone].map((p,i) => p && [...shiftTimestamps(p,i*45000)]);
+  const page = await context.newPage();
+  try {
+    await page.goto(base+'/manager.html');
+    const result = await page.evaluate(async ({parts,channels}) => {
+      const {prepareGappedMp4} = await import('./gapped-mp4.mjs');
+      const chunks = [], segments = [];
+      let bytes = 0;
+      for (const [i,part] of parts.entries()) {
+        const byteStart = bytes;
+        if (part) { chunks.push(new Uint8Array(part)); bytes += part.length; }
+        segments.push({start:i*.5,end:(i+1)*.5,byteStart,byteEnd:bytes});
+      }
+      const root = await navigator.storage.getDirectory(), name = 'silent-interlude.mp4';
+      const dest = await root.getFileHandle(name,{create:true});
+      const video = document.createElement('video'), audio = new AudioContext();
+      const splitter = audio.createChannelSplitter(channels), muted = audio.createGain();
+      muted.gain.value = 0;
+      audio.createMediaElementSource(video).connect(splitter);
+      muted.connect(audio.destination);
+      const meters = Array.from({length:channels},(_,i) => {
+        const meter = audio.createAnalyser();
+        splitter.connect(meter,i).connect(muted);
+        return meter;
+      });
+      let url;
+      try {
+        const cut = await prepareGappedMp4(new Blob(chunks),null,{video:{segments}});
+        try {
+          const writer = await dest.createWritable();
+          try { await cut.writeTo(writer); await writer.close(); }
+          catch (e) { await writer.abort().catch(()=>{}); throw e; }
+        } finally { cut.dispose(); }
+        url = URL.createObjectURL(await dest.getFile());
+        video.src = url;
+        document.body.append(video);
+        await audio.resume();
+        await video.play();
+        const peakAt = target => new Promise((resolve,reject) => {
+          const timer = setTimeout(()=>reject(Error('Playback stopped before '+target+' seconds')),6500);
+          function observe(_,frame) {
+            if (frame.mediaTime < target) { video.requestVideoFrameCallback(observe); return; }
+            clearTimeout(timer);
+            resolve(meters.map(meter => {
+              const samples = new Float32Array(meter.fftSize);
+              meter.getFloatTimeDomainData(samples);
+              return Math.max(...samples.map(Math.abs));
+            }));
+          }
+          video.requestVideoFrameCallback(observe);
+        });
+        return {peaks:[await peakAt(.22),await peakAt(2),await peakAt(5.2)],duration:video.duration};
+      } finally {
+        video.pause(); video.removeAttribute('src'); video.load(); video.remove();
+        if (url) URL.revokeObjectURL(url);
+        await audio.close(); await root.removeEntry(name);
+      }
+    },{parts,channels});
+    assert.ok(Math.abs(result.duration-5.5)<.1);
+    const [before,during,after] = result.peaks;
+    for (let i=0;i<channels;i++) {
+      assert.ok(before[i]>.04 && during[i]<.001 && after[i]>.04,'rendered sound, silence, sound on channel '+i+': '+result.peaks);
+    }
+    console.log('Played through a 4.5 s video-only interlude and measured returning sound on',channels,'channel(s)');
+  } finally { await page.close(); }
+}
 
 export async function checkSavedPair(bytes, sources) {
   const open = parts => new Input({source:new BlobSource(new Blob(parts)), formats:[MP4]});

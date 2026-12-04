@@ -1,7 +1,7 @@
 import {readFile} from 'node:fs/promises';
 
 // Shift only the 90 kHz PTS/DTS in PES headers, preserving the original samples.
-export function shiftTimestamps(bytes, delta) {
+export function shiftTimestamps(bytes, delta, audioDelta = delta) {
   const block = new Uint8Array(bytes);
   for (let at=0; at<block.length; at+=188) {
     if (!(block[at+1] & 64) || !(block[at+3] & 16)) continue;
@@ -11,7 +11,7 @@ export function shiftTimestamps(bytes, delta) {
     for (let j=0; j<stamps; j++) {
       const p = pes + 9 + 5*j;
       const time = (block[p] & 14)*2**29 + block[p+1]*2**22 + (block[p+2] >> 1)*2**15 +
-        block[p+3]*128 + (block[p+4] >> 1) + delta;
+        block[p+3]*128 + (block[p+4] >> 1) + ((block[pes+3] & 0xe0) === 0xc0 ? audioDelta : delta);
       block[p] = (block[p]&0xf1) | ((Math.floor(time/2**30)&7)<<1);
       block[p+1] = Math.floor(time/2**22)&255;
       block[p+2] = ((Math.floor(time/2**15)&127)<<1)|1;

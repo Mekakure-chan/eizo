@@ -60,6 +60,18 @@ test('video alone cannot satisfy an external audio rendition', async () => {
   await assert.rejects(preparePair(file, file, capture, false, new AbortController().signal), {name:'Mp4MergeError', message:/音声トラック/});
 });
 
+test('canceling during the final joined MP4 write does not report completion and the input can be saved again', async () => {
+  const signal = new AbortController().signal;
+  const pair = await preparePair(await fixture('video'),await fixture('audio'),capture,false,signal);
+  try {
+    const cancel = new AbortController(), progress = [];
+    await assert.rejects(pair.writeTo({write() { cancel.abort(); }},cancel.signal,v => progress.push(v)),
+      {name:'AbortError'});
+    assert.ok(!progress.includes(1));
+    assert.ok((await write(pair,signal)).size>0);
+  } finally { pair.dispose(); }
+});
+
 test('a separate TS audio rendition cannot silently change AAC format inside one MP4 track', async () => {
   const samples = changedArchives.tsrate;
   const audio = new Blob([samples[0].data,shiftTimestamps(samples[5].data,-127800)]);

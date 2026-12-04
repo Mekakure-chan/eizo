@@ -167,6 +167,75 @@ test('a gapped join cannot label 44.1 kHz stereo samples as the preceding 48 kHz
   } finally { cut.dispose(); }
 });
 
+test('two intact TS runs drop only AAC preroll that would precede the last saved packet',async () => {
+  const second = shiftTimestamps(tsBytes,270000);
+  const file = new Blob([tsBytes,second]);
+  const cut = await prepareGappedMp4(file,null,{video:{segments:[
+    {start:0,end:1.5,byteStart:0,byteEnd:tsBytes.length},
+    {start:1.5,end:3,byteStart:tsBytes.length,byteEnd:tsBytes.length},
+    {start:3,end:4.5,byteStart:tsBytes.length,byteEnd:file.size}
+  ]}});
+  try {
+    const src = await packetTimes(new Blob([tsBytes]),'audio',MPEG_TS);
+    const expected = [...src,...src.slice(1).map(p=>({...p,timestamp:p.timestamp+1.5}))];
+    const output = await writePrepared(cut);
+    const audio = await packetTimes(output,'audio');
+    assert.equal(audio.length,expected.length);
+    for (const [i,p] of expected.entries()) {
+      assert.deepEqual(audio[i].data,p.data.subarray(p.data[1]&1 ? 7 : 9));
+      assert.ok(Math.abs(audio[i].timestamp-(p.timestamp-src[0].timestamp))<.001);
+    }
+    assert.equal((await packetTimes(output,'video')).length,30);
+  } finally { cut.dispose(); }
+});
+
+for (const [scenario,title] of [
+  ['outro','retains a declared video-only outro after a gap'],
+  ['interlude','retains a declared video-only interlude and its returning audio after a gap'],
+  ['early','rejects returning sound one second before the end of a declared video-only interlude']
+]) {
+  test(title,async () => {
+    const returns = scenario !== 'outro';
+    const silent = new Uint8Array(await readFile(new URL('./fixtures/video-only.ts',import.meta.url)));
+    const parts = [null,tsBytes,silent,silent,silent,...(returns ? [tsBytes] : [])];
+    const chunks = [], segments = [], sourceAudio = [];
+    let byteEnd = 0;
+    for (const [i,bytes] of parts.entries()) {
+      const byteStart = byteEnd;
+      if (bytes) {
+        const delta = i*135000;
+        const chunk = shiftTimestamps(bytes,delta,scenario === 'early' && i === parts.length-1 ? delta-90000 : delta);
+        chunks.push(chunk);
+        byteEnd += chunk.length;
+        if (bytes === tsBytes) sourceAudio.push(...await packetTimes(new Blob([chunk]),'audio',MPEG_TS));
+      }
+      segments.push({start:i*1.5,end:(i+1)*1.5,byteStart,byteEnd});
+    }
+    const cut = await prepareGappedMp4(new Blob(chunks),null,{video:{segments}});
+    try {
+      if (scenario === 'early') {
+        let wrote = false;
+        await assert.rejects(cut.writeTo({write() { wrote=true; }}),{name:'Mp4MergeError',message:/無音区間の長さ/});
+        assert.equal(wrote,false);
+        return;
+      }
+      const output=await writePrepared(cut);
+      const video=await packetTimes(output,'video'), audio=await packetTimes(output,'audio');
+      assert.equal(video.length,(parts.length-1)*15);
+      const added = audio.length-sourceAudio.length;
+      if (returns) assert.ok(Math.abs(added*1024/48000-4.5)<.05,'explicit silence keeps the audio decoder on time');
+      else assert.equal(added,0);
+      for (const [i,original] of sourceAudio.entries()) {
+        const header = original.data[1]&1 ? 7 : 9;
+        const saved = audio[returns && i >= sourceAudio.length/2 ? i+added : i];
+        assert.deepEqual(saved.data,original.data.subarray(header));
+        assert.ok(Math.abs(saved.timestamp-(original.timestamp-sourceAudio[0].timestamp)) < .001);
+      }
+      assert.ok(Math.abs(video.at(-1).timestamp-(parts.length-1)*1.5)<.15);
+    } finally { cut.dispose(); }
+  });
+}
+
 test('a gapped export exposes playback metadata before the first sample', async () => {
   const {file,tracks} = muxedGap();
   const cut = await prepareGappedMp4(file,null,tracks);
