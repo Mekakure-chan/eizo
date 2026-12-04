@@ -3,15 +3,11 @@ import {
   MPEG_TS,
   MP4,
   BlobSource,
-  EncodedAudioPacketSource,
   EncodedPacketSink,
-  EncodedVideoPacketSource,
   Input,
   Mp4OutputFormat,
-  Output,
-  StreamTarget
 } from './vendor/mediabunny-1.66.2.mjs';
-import { audioClockOffset } from './paired-mp4.mjs';
+import { audioClockOffset, indexedJoinOutput } from './paired-mp4.mjs';
 import { Mp4MergeError, classifyMergeError } from './mp4-merge-compat.mjs';
 import { TrackTime } from './mp4-track-time.mjs';
 
@@ -117,6 +113,23 @@ async function keyAtOrAfter(sink, timestamp) {
   return packet || null;
 }
 
+// A TS can add an audio PID after a video-only intro. The demuxer for the
+// entire file reports the tracks from the initial program map.
+async function findLateTsAudio(file, intervals, initial, format, signal) {
+  for (let i=1;i<intervals.length;i++) {
+    signal.throwIfAborted();
+    const part=intervals[i];
+    const input=new Input({formats:[MPEG_TS],source:new BlobSource(file.slice(part.byteStart,part.byteEnd)),initInput:initial});
+    try {
+      if ((await input.getAudioTracks()).length) {
+        return {input, index:i, audio:await inspect(input,'audio',[part],format)};
+      }
+    } catch (error) { input.dispose(); throw error; }
+    input.dispose();
+  }
+  return null;
+}
+
 function playlistTime(media, packet) {
   return packet.timestamp - media.origin;
 }
@@ -154,8 +167,14 @@ async function makeClips(video, audio, intervals, videoSpans, signal) {
       omitted.push({ start: interval.start, end: interval.end });
       continue;
     }
-    const clip = {start:videoStart,end:interval.end,stopBefore:Infinity};
-    if (audio && videoSpans.some(span => span.start < interval.end - EPSILON && span.end > interval.end + EPSILON)) {
+    const clip = {start:videoStart,end:interval.end,firstSequence:key.sequenceNumber,stopBefore:Infinity};
+    const reachesLastVideo = Math.abs(interval.end-videoSpans.at(-1).end)<EPSILON;
+    if (reachesLastVideo && (!audio || audio.muxed)) {
+      // EXTINF can end before the presentation time of a retained reference
+      // picture. The complete final span supplies its own end on the video clock.
+      const end = await video.track.computeDurationOrNull();
+      if (Number.isFinite(end)) clip.end = Math.max(clip.end,end-video.origin);
+    } else if (audio && videoSpans.some(span => span.start < interval.end - EPSILON && span.end > interval.end + EPSILON)) {
       Object.assign(clip,await decodableTail(video,key,interval.end,signal));
       if (clip.end <= videoStart + EPSILON) {
         omitted.push({start:interval.start,end:interval.end});
@@ -221,20 +240,24 @@ function* audioRanges(media, clips) {
   }
 }
 
-async function* selectedPackets(media, clips, kind, firstAxis, globalOrigin, signal) {
+async function* selectedPackets(media, clips, kind, firstAxis, globalOrigin, signal, options) {
   if (media.perSegment) {
     for (const {segment, byteEnd, wholeClip} of audioRanges(media, clips)) {
       signal.throwIfAborted();
       const bytes = media.file.slice(segment.byteStart, byteEnd);
       const source = media.fragmentInit ? new Blob([media.fragmentInit, bytes]) : bytes;
-      const segmentInput = new Input({formats:[media.format], source:new BlobSource(source)});
+      // HLS can cut H.264 between keyframes. The TS demuxer initializes all
+      // tracks, including video, even when only the AAC packets are requested.
+      const segmentInput = new Input({formats:[media.format], source:new BlobSource(source),
+        initInput:media.format === MPEG_TS ? media.track.input : undefined});
       try {
-        const track = await segmentInput.getPrimaryAudioTrack();
-        if (!track) throw new Mp4MergeError('音声区間に音声トラックがありません。');
+        const tracks = await segmentInput.getAudioTracks();
+        const track = tracks.find(t => t.id === media.track.id) || (tracks.length === 1 ? tracks[0] : null);
+        if (!track) throw new Mp4MergeError('音声区間で選択した音声トラックを確認できません。');
         const sink = new EncodedPacketSink(track);
-        const first = await sink.getFirstPacket();
+        const first = await sink.getFirstPacket(headersOnly);
         if (!first) continue;
-        for await (const packet of sink.packets()) {
+        for await (const packet of sink.packets(undefined,undefined,options)) {
           signal.throwIfAborted();
           const relative = segment.start + packet.timestamp - first.timestamp;
           const sourceTime = relative + media.shift;
@@ -249,12 +272,12 @@ async function* selectedPackets(media, clips, kind, firstAxis, globalOrigin, sig
     }
     return;
   }
-  for await (const packet of media.sink.packets()) {
+  for await (const packet of media.sink.packets(undefined,undefined,options)) {
     signal.throwIfAborted();
     const sourceTime = playlistTime(media, packet) + media.shift;
     const clip = clipForTime(clips, sourceTime);
     if (!clip) continue;
-    if (kind === 'video' && packet.sequenceNumber >= clip.stopBefore) continue;
+    if (kind === 'video' && (packet.sequenceNumber < clip.firstSequence || packet.sequenceNumber >= clip.stopBefore)) continue;
     const timestamp = outputTime(media, clip, packet.timestamp, firstAxis, globalOrigin);
     if (timestamp < -EPSILON) continue;
     yield { packet, timestamp };
@@ -269,20 +292,13 @@ async function mux(video, audio, clipPlan, writer, signal, progress) {
   const expectedDuration = clipPlan.duration;
   if (!(expectedDuration > 0)) throw new Mp4MergeError(noOverlap);
 
-  const target = new StreamTarget(new WritableStream({
-    write(chunk) {
-      signal.throwIfAborted();
-      return writer.write(chunk);
-    }
-  }), { chunked: true, chunkSize: 1024 * 1024 });
-  const output = new Output({ format: new Mp4OutputFormat({ fastStart: 'fragmented' }), target });
-  const image = new EncodedVideoPacketSource(video.codec);
-  const sound = audio ? new EncodedAudioPacketSource(audio.codec) : null;
-  output.addVideoTrack(image, { rotation: await video.track.getRotation() });
-  if (sound) output.addAudioTrack(sound);
-
-  const vi = selectedPackets(video, clips, 'video', firstAxis, globalOrigin, signal);
-  const ai = audio ? selectedPackets(audio, clips, 'audio', firstAxis, globalOrigin, signal) : null;
+  const packets = (track,kind,options) => selectedPackets(track,clips,kind,firstAxis,globalOrigin,signal,options);
+  async function* audioPackets(options) {
+    for await (const item of packets(audio,'audio',options)) yield item.packet;
+  }
+  const {output,image,sound} = await indexedJoinOutput(video,audio,packets(video,'video',headersOnly),audioPackets,writer,signal);
+  const vi = packets(video,'video');
+  const ai = audio ? packets(audio,'audio') : null;
   let v, a;
   const videoTime = new TrackTime(), audioTime = new TrackTime();
   let maxTime = 0, lastProgress = -1;
@@ -318,7 +334,11 @@ async function mux(video, audio, clipPlan, writer, signal, progress) {
     }
     if (videoTime.first === Infinity || (audio && audioTime.first === Infinity)) throw new Mp4MergeError(noOverlap);
     videoTime.verify('映像', expectedDuration);
-    if (audio) audioTime.verify('音声', expectedDuration);
+    if (audio) {
+      const expectedAudio = audio.startsAt === undefined ? expectedDuration :
+        clips.reduce((sum,clip) => sum+Math.max(0,clip.end-Math.max(clip.start,audio.startsAt)),0);
+      audioTime.verify('音声',expectedAudio);
+    }
     image.close();
     sound?.close();
     signal.throwIfAborted();
@@ -353,7 +373,9 @@ export async function prepareGappedMp4(videoFile, audioFileOrNull, tracks, signa
   const audioInput = audioFileOrNull
     ? new Input({ formats: [MP4, MPEG_TS, ADTS], source: new BlobSource(audioFileOrNull) })
     : videoInput;
+  let lateAudio;
   const dispose = () => {
+    lateAudio?.input.dispose();
     videoInput.dispose();
     if (audioInput !== videoInput) audioInput.dispose();
   };
@@ -372,10 +394,17 @@ export async function prepareGappedMp4(videoFile, audioFileOrNull, tracks, signa
       // only recorded the video table. Video-only files simply return null.
       const candidate = await audioInput.getPrimaryAudioTrack();
       if (candidate) audio = await inspect(audioInput, 'audio', audioIntervals, format);
+      else if (video.format === MPEG_TS) {
+        lateAudio = await findLateTsAudio(videoFile,audioIntervals,videoInput,format,signal);
+        if (lateAudio) {
+          audio = lateAudio.audio;
+          audio.startsAt = audioIntervals[lateAudio.index].start;
+        }
+      }
     }
     if (audio) {
       audio.file = audioFileOrNull || videoFile;
-      audio.segments = audioIntervals;
+      audio.segments = lateAudio ? audioIntervals.slice(lateAudio.index) : audioIntervals;
       audio.muxed = audioInput === videoInput;
       const initBytes = audioSpec.initBytes ?? audioIntervals[0].byteStart;
       if (audio.muxed && audio.format === MP4 && initBytes > 0) audio.fragmentInit = audio.file.slice(0, initBytes);

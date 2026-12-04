@@ -7,6 +7,8 @@ import {fileURLToPath} from 'node:url';
 import {promisify} from 'node:util';
 import {runInNewContext} from 'node:vm';
 import {exportTsAsMp4} from '../extension/mp4.mjs';
+import {preparePair} from '../extension/paired-mp4.mjs';
+import {prepareGappedMp4} from '../extension/gapped-mp4.mjs';
 
 // Invoked by windows-media.ps1 in its own empty temporary directory.
 const [toolsDirectory, scratch, lavDirectory] = process.argv.slice(2);
@@ -53,22 +55,26 @@ async function makeMovie(name,seconds,rate,gop) {
 }
 
 async function timestamps(file,track) {
-  const {stdout} = await ffprobe('-v','error','-select_streams',track,'-show_packets','-show_entries','packet=pts,dts',
+  const {stdout} = await ffprobe('-v','error','-select_streams',track,'-show_packets','-show_entries','packet=pts_time,dts_time',
     '-of','csv=p=0',file);
-  return stdout.trim().split(/\r?\n/).filter(line=>/^-?\d+,-?\d+/.test(line)).map(line=>line.split(',',2).map(Number));
+  return stdout.trim().split(/\r?\n/).filter(line=>/^-?[\d.]+,-?[\d.]+/.test(line)).map(line=>line.split(',',2).map(Number));
 }
 
-async function compareClocks({reference,result}) {
+async function compareClocks({reference,result}, audioReference = reference) {
   let origin;
-  for (const [track,scale] of [['v:0',90000],['a:0',44100]]) {
-    const original = await timestamps(reference,track), saved = await timestamps(result,track);
+  for (const track of ['v:0','a:0']) {
+    const source = track === 'v:0' ? reference : audioReference;
+    const original = await timestamps(source,track), saved = await timestamps(result,track);
     assert.equal(saved.length,original.length,track+' packet count');
     assert.ok(original.length>1);
     // One origin for both tracks: normalizing each separately would hide A/V drift.
-    origin ??= (saved[0][0]-original[0][0])/scale;
+    origin ??= saved[0][0]-original[0][0];
     let worst = 0;
+    // A new muxer may choose different decode times for pictures in a reordered GOP.
+    // In the separate-track case, compare all presentation times and independently decode all frames.
+    const columns = reference === audioReference || track === 'a:0' ? [0,1] : [0];
     for (let i=0;i<original.length;i++) {
-      for (const k of [0,1]) worst=Math.max(worst,Math.abs((saved[i][k]-original[i][k])/scale-origin));
+      for (const k of columns) worst=Math.max(worst,Math.abs(saved[i][k]-original[i][k]-origin));
     }
     assert.ok(worst <= .001,track+' largest timestamp error: '+worst+' s');
     console.log(track,saved.length,'packets; largest clock difference',(worst*1000).toFixed(3),'ms');
@@ -79,6 +85,92 @@ async function decodedHash(file,track) {
   const args = ['-i',file,'-map','0:'+track];
   if (track==='v') args.push('-fps_mode','passthrough');
   return (await ffmpeg(...args,'-f','hash','-hash','sha256','-')).stdout.trim();
+}
+
+async function decodedFrames(file) {
+  const {stdout}=await ffmpeg('-copyts','-i',file,'-map','0:v:0','-fps_mode','passthrough','-enc_time_base','demux',
+    '-f','framehash','-hash','sha256','-');
+  const [,num,den]=stdout.match(/#tb 0: (\d+)\/(\d+)/);
+  return stdout.split(/\r?\n/).filter(line=>/^0,/.test(line)).map(line=>{
+    const fields=line.split(',');
+    return {time:Number(fields[2])*Number(num)/Number(den),hash:fields.at(-1).trim()};
+  });
+}
+
+async function audioPackets(file) {
+  const {stdout}=await ffprobe('-v','error','-select_streams','a:0','-show_packets','-show_data_hash','md5',
+    '-show_entries','packet=pts_time,data_hash','-of','compact=p=0',file);
+  return [...stdout.matchAll(/pts_time=([-\d.]+)[^\n]*?data_hash=MD5:([a-f0-9]+)/g)].map(m=>({time:Number(m[1]),hash:m[2]}));
+}
+
+function verifyOneCut(source,saved,kind) {
+  let before=0;
+  while (before<saved.length && source[before].hash===saved[before].hash) before++;
+  assert.ok(before>0 && before<saved.length);
+  const missing=source.length-saved.length;
+  assert.ok(missing>0);
+  const shiftBefore=saved[0].time-source[0].time;
+  const shiftAfter=saved.at(-1).time-source.at(-1).time;
+  for (let i=0;i<saved.length;i++) {
+    const original=source[i+(i<before ? 0 : missing)];
+    assert.equal(saved[i].hash,original.hash,kind+' content across the cut, sample '+i);
+    assert.ok(Math.abs(saved[i].time-original.time-(i<before ? shiftBefore : shiftAfter))<.001,kind+' retained clock');
+  }
+  return {shiftBefore,shiftAfter};
+}
+
+async function verifyCut(reference,result) {
+  const image=verifyOneCut(await decodedFrames(reference),await decodedFrames(result),'video');
+  const sound=verifyOneCut(await audioPackets(reference),await audioPackets(result),'audio');
+  assert.ok(Math.abs(image.shiftBefore-sound.shiftBefore)<.001 && Math.abs(image.shiftAfter-sound.shiftAfter)<.001,
+    'audio and video must lose the same amount of time');
+}
+
+async function writeJoin(name, prepared) {
+  const file = await open(path.join(scratch,name),'wx');
+  try {
+    await prepared.writeTo({async write({position,data}) {
+      let at=0;
+      while (at<data.length) {
+        const {bytesWritten} = await file.write(data,at,data.length-at,position+at);
+        assert.ok(bytesWritten>0);
+        at+=bytesWritten;
+      }
+    }},new AbortController().signal,()=>{});
+  } finally { await file.close(); prepared.dispose(); }
+}
+
+async function saveWithGap(name) {
+  const list = await readFile(path.join(scratch,name+'.m3u8'),'utf8');
+  const lengths = [...list.matchAll(/^#EXTINF:([\d.]+)/gm)].map(m=>Number(m[1]));
+  const ranges = [...list.matchAll(/^#EXT-X-BYTERANGE:(\d+)@(\d+)/gm)];
+  const input = await openAsBlob(path.join(scratch,name+'.ts')), slices=[], segments=[];
+  let time=0, bytes=0;
+  for (const [i,range] of ranges.entries()) {
+    const start=time, byteStart=bytes;
+    time+=lengths[i];
+    if (i!==Math.floor(ranges.length*.45)) {
+      const offset=Number(range[2]), length=Number(range[1]);
+      slices.push(input.slice(offset,offset+length)); bytes+=length;
+    }
+    segments.push({start,end:time,byteStart,byteEnd:bytes});
+  }
+  const prepared=await prepareGappedMp4(new Blob(slices),null,{video:{initBytes:0,segments}});
+  const result=name+'-gap.mp4';
+  await writeJoin(result,prepared);
+  return result;
+}
+
+async function saveSeparate(name,reference) {
+  const video=name+'-video.mp4', audio=name+'-audio.mp4';
+  await ffmpeg('-i',reference,'-map','0:v:0','-c','copy','-movflags','+frag_keyframe+empty_moov+default_base_moof',video,
+    '-map','0:a:0','-c','copy','-movflags','+frag_keyframe+empty_moov+default_base_moof','-frag_duration','4000000',audio);
+  const joined=await preparePair(await openAsBlob(path.join(scratch,video)),await openAsBlob(path.join(scratch,audio)),
+    {video:{},audio:{}},false,new AbortController().signal);
+  const result=name+'-joined.mp4';
+  await writeJoin(result,joined);
+  await compareClocks({reference:video,result},audio);
+  return result;
 }
 
 async function checkColdSeeks(file) {
@@ -100,6 +192,13 @@ async function checkColdSeeks(file) {
     assert.ok(match && Number(match[1])<size/8,'cold seek scanned too much of the '+size+' byte movie at '+seconds+' s');
     console.log('cold seek',seconds,'s:',match[1],'bytes read');
   }
+  if (lavDirectory) {
+    const streams=await ffprobe('-v','error','-show_entries','stream=time_base','-of','json',file);
+    const timescales=JSON.parse(streams.stdout).streams.map(stream=>stream.time_base);
+    const {stdout}=await execute('python',[fileURLToPath(new URL('./windows-lav-seek.py',import.meta.url)),
+      lavDirectory,path.join(scratch,file),...timescales],{windowsHide:true});
+    console.log(file,stdout.trim());
+  }
 }
 
 for (const [name,seconds,rate,gop] of [['vfr-short',38,30,48],['vfr-hour',3720,10,32]]) {
@@ -110,11 +209,13 @@ for (const [name,seconds,rate,gop] of [['vfr-short',38,30,48],['vfr-hour',3720,1
   }
   if (seconds>3600) {
     await checkColdSeeks(movie.result);
-    if (lavDirectory) {
-      const {stdout} = await execute('python',[fileURLToPath(new URL('./windows-lav-seek.py',import.meta.url)),
-        lavDirectory,path.join(scratch,movie.result)],{windowsHide:true});
-      console.log(stdout.trim());
-    }
+    const separate=await saveSeparate(name,movie.reference);
+    await checkColdSeeks(separate);
+    for (const track of ['v','a']) assert.equal(await decodedHash(separate,track),await decodedHash(movie.reference,track));
   }
+  const cut=await saveWithGap(name);
+  await verifyCut(movie.reference,cut);
+  if (seconds>3600) await checkColdSeeks(cut);
+  await ffmpeg('-xerror','-i',cut,'-map','0:v:0','-map','0:a:0','-f','null','-');
   console.log(name,'playback check passed');
 }

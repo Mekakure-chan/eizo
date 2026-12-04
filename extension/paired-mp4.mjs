@@ -2,6 +2,7 @@ import { ADTS, MPEG_TS, MP4, BlobSource, Input, EncodedPacketSink, EncodedVideoP
   EncodedAudioPacketSource, Mp4OutputFormat, Output, StreamTarget } from './vendor/mediabunny-1.66.2.mjs';
 import { Mp4MergeError, classifyMergeError } from './mp4-merge-compat.mjs';
 import { checkTrackDuration, TrackTime } from './mp4-track-time.mjs';
+import { adtsFormat } from './ts-audio-hint.mjs';
 
 const wrapPeriod = 2 ** 33 / 90000;
 const noOverlap = '映像と音声の再生時刻が重なる区間がありません。';
@@ -79,14 +80,65 @@ async function clip(video, audio, offset, live, partial) {
   return { v, a, origin, end, limit: partial ? commonEnd : Infinity };
 }
 
-async function mux(video, audio, offset, range, writer, signal, progress) {
-  // The caller owns the file transaction. Only it may commit after the final cancel check.
+// Reserve the front sample tables from packet headers. A player can seek either
+// track without scanning the movie, and the destination receives each payload once.
+export async function indexedJoinOutput(video, audio, videoHeaders, audioPackets, writer, signal) {
+  signal.throwIfAborted();
+  let videoCount = 0, audioCount = 0;
+  try {
+    for await (const _ of videoHeaders) {
+      signal.throwIfAborted();
+      videoCount++;
+    }
+    if (audio) {
+      const checkAdts = audio.codec === 'aac' && !audio.decoderConfig.description &&
+        (audio.format === MPEG_TS || audio.format === ADTS);
+      let expectedFormat = checkAdts ? adtsFormat(audio.first.data) : undefined;
+      for await (const packet of audioPackets(checkAdts ? undefined : {metadataOnly:true})) {
+        signal.throwIfAborted();
+        if (checkAdts) {
+          const format = adtsFormat(packet.data);
+          expectedFormat ??= format;
+          if (format !== undefined && format !== expectedFormat) {
+            throw new Mp4MergeError('途中で音声の形式（周波数・チャンネルなど）が変わり、この配信を1本のMP4に結合できませんでした。');
+          }
+        }
+        audioCount++;
+      }
+    }
+  } catch (error) {
+    signal.throwIfAborted();
+    throw classifyMergeError(error);
+  }
+  if (!videoCount || (audio && !audioCount)) throw new Mp4MergeError(noOverlap);
   const target = new StreamTarget(new WritableStream({ write(chunk) { signal.throwIfAborted(); return writer.write(chunk); } }),
     { chunked: true, chunkSize: 1024 * 1024 });
-  const output = new Output({ format: new Mp4OutputFormat({ fastStart: 'fragmented' }), target });
-  const image = new EncodedVideoPacketSource(video.codec), sound = new EncodedAudioPacketSource(audio.codec);
-  output.addVideoTrack(image, { rotation: await video.track.getRotation() });
-  output.addAudioTrack(sound);
+  const output = new Output({ format: new Mp4OutputFormat({ fastStart: 'reserve' }), target });
+  const image = new EncodedVideoPacketSource(video.codec), sound = audio ? new EncodedAudioPacketSource(audio.codec) : null;
+  output.addVideoTrack(image, { rotation: await video.track.getRotation(), maximumPacketCount:videoCount });
+  if (sound) output.addAudioTrack(sound, { maximumPacketCount:audioCount });
+  return { output, image, sound };
+}
+
+async function mux(video, audio, offset, range, writer, signal, progress) {
+  const headers = {metadataOnly:true};
+  let commonEnd = range.limit;
+  async function* videoHeaders() {
+    let end = -Infinity;
+    for await (const packet of video.sink.packets(range.v,undefined,headers)) {
+      if (packet.timestamp >= range.limit) break;
+      end = Math.max(end,packet.timestamp + packet.duration);
+      yield packet;
+    }
+    if (Number.isFinite(range.limit)) commonEnd = Math.min(range.limit,end);
+  }
+  async function* audioPackets(options) {
+    for await (const packet of audio.sink.packets(range.a,undefined,options)) {
+      if (packet.timestamp + offset >= commonEnd) break;
+      yield packet;
+    }
+  }
+  const {output,image,sound} = await indexedJoinOutput(video,audio,videoHeaders(),audioPackets,writer,signal);
   const vi = video.sink.packets(range.v), ai = audio.sink.packets(range.a);
   let videoMeta = { decoderConfig: video.decoderConfig }, audioMeta = { decoderConfig: audio.decoderConfig };
   try {

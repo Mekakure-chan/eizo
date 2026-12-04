@@ -7,6 +7,7 @@ const mismatch = "The requested module './mp4.mjs' does not provide an export na
 test('only packaged module failures qualify and only work in flight delays a retry', () => {
   assert.ok(isUpdateModuleError(mismatch));
   assert.ok(isUpdateModuleError("The requested module './ts-tail.mjs' does not provide an export named 'setBoundaryDuration'"));
+  assert.ok(isUpdateModuleError("The requested module './ts-audio-hint.mjs' does not provide an export named 'adtsFormat'"));
   const base = 'chrome-extension://fixture/';
   assert.ok(isUpdateModuleError(mismatch.replace('./mp4.mjs',base+'mp4.mjs'),base));
   assert.ok(isUpdateModuleError('Failed to fetch dynamically imported module: '+base+'paired-mp4.mjs',base));

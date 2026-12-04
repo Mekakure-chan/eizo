@@ -22,8 +22,8 @@ export async function testMissingAudio({mode,context,base,cdn,nextQueue}) {
 }
 
 export async function testMergeFailure({mode,context,worker,base,top,cdn,nextQueue,startFromToolbar,panelView,expectTabIcon,until}) {
-  const automatic = mode === 'joinfailauto';
-  const folderName = '結合エラーのテスト';
+  const automatic = mode !== 'joinfailmanual';
+  const folderName = '結合エラーのテスト-'+mode;
   const url = cdn + '/' + mode + '/1080p/video.m3u8';
   const index = await context.newPage();
   const dialogs = [];
@@ -61,7 +61,7 @@ export async function testMergeFailure({mode,context,worker,base,top,cdn,nextQue
     const {state,page} = await index.evaluate(async url =>
       (await (await import('./queue.mjs')).allEntries(false)).find(item => item.page.job.url === url),url);
     assert.equal(state.phase,'mergeFailed',state.text);
-    assert.match(state.text,/再生時刻/);
+    assert.match(state.text,mode === 'joinfailrate' ? /音声の形式/ : /再生時刻/);
     assert.match(state.omittedRanges.join(' '),/2\/3 区間目/);
     await row.locator('.phase[data-group="stopped"]').waitFor();
     assert.match(await row.innerText(),/結合に失敗しました/);
@@ -93,7 +93,7 @@ export async function testMergeFailure({mode,context,worker,base,top,cdn,nextQue
     if (automatic) {
       // A second real job can acquire the released slot and commit to the same folder.
       await index.evaluate(async job => (await import('./jobs.mjs')).openTransfer(job),{
-        kind:'file',label:'after-merge-failure',url:top+'/clip.mp4',extension:'mp4'
+        kind:'file',label:'after-merge-failure',url:top+'/clip.mp4?case='+mode,extension:'mp4'
       });
       await until(() => index.evaluate(async name => {
         const dest = await (await navigator.storage.getDirectory()).getDirectoryHandle(name);

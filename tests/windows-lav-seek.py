@@ -1,6 +1,7 @@
 """Read the synthetic test MP4 using the same native demuxer as MPC-HC."""
 import ctypes as c
 import os
+from fractions import Fraction
 from pathlib import Path
 import sys
 
@@ -17,7 +18,7 @@ def api(library, name, result, *arguments):
     return fn
 
 
-def main(folder, movie):
+def main(folder, movie, time_bases):
     with os.add_dll_directory(str(folder)):
         fmt = c.CDLL(str(folder / 'avformat-lav-62.dll'))
         codec = c.CDLL(str(folder / 'avcodec-lav-62.dll'))
@@ -39,13 +40,13 @@ def main(folder, movie):
             try:
                 assert pkt and stream_info(ctx, None) >= 0
                 for seconds in positions:
-                    assert seek(ctx, 0, seconds * 90000, 1) >= 0
+                    assert seek(ctx, 0, int(seconds / time_bases[0]), 1) >= 0
                     first = {}
                     for _ in range(800):
                         assert read(ctx, pkt) >= 0
                         p = pkt.contents
                         if p.stream not in first:
-                            first[p.stream] = p.pts / (90000 if p.stream == 0 else 44100)
+                            first[p.stream] = p.pts * time_bases[p.stream]
                             if p.stream == 0:
                                 assert p.flags & 1, (seconds, 'video preroll did not start at a keyframe')
                         unref(pkt)
@@ -60,4 +61,4 @@ def main(folder, movie):
 
 
 if __name__ == '__main__':
-    main(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
+    main(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), [Fraction(value) for value in sys.argv[3:5]])

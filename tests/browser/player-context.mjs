@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { serveArchive637, testAutoGap637 } from './automatic-gaps.mjs';
 import { testMergeFailure, testMissingAudio } from './merge-failure.mjs';
+import { changedArchives, shiftTimestamps } from '../ts-changes.mjs';
 import { testModuleUpdate } from './module-update.mjs';
 import { testDetectionNavigation, testQueueDeparture, testReadyQueueNavigation, testStaleSelection } from './navigation.mjs';
 import { testSourceFolderPermission, testSourcePanelReload, testSourcePanelConnection } from './source-panel.mjs';
@@ -108,7 +109,7 @@ const midTransfer = new Set(['midclose','remount','sourceclosed','changedpage','
 const restricted = new Set(['framed','framedlegacy','framedoff','frameddenied','ownerclosed','remount','sourceclosed','changedpage','publicparts','publicframed','spachange','detachedinvalid','topplayer','livestopinline','parallel','cancelpicker','singlelive','listlive']);
 const playerDenial = new Set(['denied','frameddenied']);
 const qualityModes = new Set(['displayquality','unplayedquality','ambiguousquality']);
-const damagedModes = new Set(['gaprerun','gapsetting','gapfolder','gapmanager','gapclockpair','gapmuxed','joinfailauto','joinfailmanual']);
+const damagedModes = new Set(['gaprerun','gapsetting','gapfolder','gapmanager','gapclockpair','gapmuxed','joinfailauto','joinfailmanual','joinfailrate']);
 
 const servers = [], requests = [], releases = new Map(), ended = new Set(), watchLoads = new Map();
 let player, cdn, audio, top, rejectPlaylist = false, repairDirectFile = false;
@@ -128,7 +129,7 @@ function media(req, res) {
   const valid = damaged || qualityModes.has(scenario) || ['manual','updatepair','retrypair','publicframed','savelimit','fragmentcheck','segment403','missingtrack','shortsound'].includes(scenario) || publicSegment || (pageClient && ref === (scenario === 'private' ? '' : playerOrigin + '/'));
   const denied = (playerDenial.has(scenario) && rejectPlaylist) || (scenario === 'recovery403' && ended.has(scenario) && leaf === '1.m4s') ||
     (scenario === 'segment403' && leaf === '2.m4s') || (damaged && leaf === '1.m4s') ||
-    (scenario === 'gapauto637' && leaf === 'p8.m4s');
+    (scenario === 'gapauto637' && leaf === 'p8.m4s') || (scenario === 'joinfailrate' && leaf === '1.ts');
   const status = valid && !denied ? 200 : 403;
   requests.push({ scenario, kind, leaf, pageClient, refMatches: valid, cookie: !!req.headers.cookie, status });
   res.setHeader('Access-Control-Allow-Origin', scenario === 'exact' ? player : '*');
@@ -147,6 +148,16 @@ function media(req, res) {
   }
   if (scenario === 'detachedinvalid' && !pageClient && leaf === '1.m4s') {
     res.writeHead(200, {'Content-Type':'video/mp4'}).end('incomplete media'); return;
+  }
+  if (scenario === 'joinfailrate') {
+    if (leaf === 'video.m3u8') {
+      res.writeHead(200,{'Content-Type':'application/vnd.apple.mpegurl'}).end(
+        '#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:0.5,\n0.ts\n#EXTINF:0.5,\n1.ts\n#EXTINF:0.5,\n2.ts\n#EXT-X-ENDLIST\n');
+    } else if (leaf === '0.ts' || leaf === '2.ts') {
+      const data = leaf === '0.ts' ? changedArchives.tsrate[0].data : shiftTimestamps(changedArchives.tsrate[5].data,-127800);
+      res.writeHead(200,{'Content-Type':'video/mp2t'}).end(data);
+    } else res.writeHead(404).end();
+    return;
   }
   if (['gapmuxed','updategap','retrygap','retrychoice'].includes(scenario) || scenario.startsWith('joinfail')) {
     if (leaf === 'video.m3u8') {
@@ -609,7 +620,7 @@ try {
         screenshots:process.env.HLS_KEEP_OUTPUT ? scratch : null});
       continue;
     }
-    if (mode === 'joinfailauto' || mode === 'joinfailmanual') {
+    if (mode.startsWith('joinfail')) {
       await testMergeFailure({mode,context,worker,base,top,cdn,nextQueue,startFromToolbar,panelView,expectTabIcon,until});
       continue;
     }

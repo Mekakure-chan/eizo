@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { writePlan } from '../extension/hls.mjs';
 import { preparePair } from '../extension/paired-mp4.mjs';
+import { changedArchives, shiftTimestamps } from './ts-changes.mjs';
 import { AdtsOutputFormat, BlobSource, BufferTarget, EncodedAudioPacketSource, EncodedPacketSink, Input, MP4, Output } from '../extension/vendor/mediabunny-1.66.2.mjs';
 
 // Small FFmpeg-generated fragmented MP4s. Both use track ID 1; the video includes B-frames.
@@ -59,6 +60,19 @@ test('video alone cannot satisfy an external audio rendition', async () => {
   await assert.rejects(preparePair(file, file, capture, false, new AbortController().signal), {name:'Mp4MergeError', message:/音声トラック/});
 });
 
+test('a separate TS audio rendition cannot silently change AAC format inside one MP4 track', async () => {
+  const samples = changedArchives.tsrate;
+  const audio = new Blob([samples[0].data,shiftTimestamps(samples[5].data,-127800)]);
+  const signal = new AbortController().signal;
+  const pair = await preparePair(await fixture('video'),audio,{video:{programTime:0},audio:{programTime:0}},false,signal);
+  try {
+    let writes = 0;
+    await assert.rejects(pair.writeTo({write() { writes++; }},signal,()=>{}),
+      {name:'Mp4MergeError',message:/音声.*形式/});
+    assert.equal(writes,0);
+  } finally { pair.dispose(); }
+});
+
 test('retrying a cut packed AAC segment preserves every audio and video packet in the joined MP4', async () => {
   const [v,a] = await Promise.all([fixture('video'),fixture('audio')]);
   const input = new Input({source:new BlobSource(a),formats:[MP4]});
@@ -107,7 +121,7 @@ test('the joined MP4 can be opened from its beginning and has a seek index', asy
       offset += length;
     }
     assert.ok(boxes.includes('moov') && boxes.includes('mdat') && boxes.indexOf('moov') < boxes.indexOf('mdat'));
-    assert.ok(boxes.includes('mfra') || !boxes.includes('moof'));
+    assert.ok(!boxes.includes('moof'),'a local player can seek with the complete sample tables in the front moov');
   } finally { pair.dispose(); }
 });
 

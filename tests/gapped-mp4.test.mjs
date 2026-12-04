@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import {changedArchives,shiftTimestamps} from './ts-changes.mjs';
 import { prepareGappedMp4 } from '../extension/gapped-mp4.mjs';
 import { BlobSource, EncodedPacketSink, Input, MP4, MPEG_TS } from '../extension/vendor/mediabunny-1.66.2.mjs';
 
@@ -110,12 +111,70 @@ test('all missing intervals fail before writing an MP4', async () => {
   );
 });
 
+test('a rounded playlist ending cannot drop pictures from the final intact TS after an earlier gap',async () => {
+  const {file,tracks}=muxedGap();
+  delete tracks.audio;
+  tracks.video.segments.at(-1).end=1.36;
+  const cut=await prepareGappedMp4(file,null,tracks);
+  try {
+    const saved=await packetTimes(await writePrepared(cut),'video');
+    assert.equal(saved.length,10);
+    assert.ok(Math.abs(saved.at(-1).timestamp-saved[0].timestamp-.9)<.001);
+  } finally { cut.dispose(); }
+});
+
+test('a muxed TS with a missing video segment keeps the AAC track which starts later',async () => {
+  const blocks=[], segments=[];
+  let end=0, byteEnd=0;
+  for (const [i,{data,duration}] of changedArchives.tslateaudio.entries()) {
+    const start=end, byteStart=byteEnd;
+    end+=duration;
+    if (i!==2) { blocks.push(data); byteEnd+=data.length; }
+    segments.push({start,end,byteStart,byteEnd});
+  }
+  const cut=await prepareGappedMp4(new Blob(blocks),null,{video:{initBytes:0,segments}});
+  try {
+    const saved=await writePrepared(cut);
+    const input=new Input({formats:[MP4],source:new BlobSource(saved)});
+    try { assert.ok(await input.getPrimaryAudioTrack(),'the late AAC track must be present'); } finally { input.dispose(); }
+    const audio=await packetTimes(saved,'audio');
+    const source=await packetTimes(new Blob([changedArchives.tslateaudio.at(-1).data]),'audio',MPEG_TS);
+    assert.equal(audio.length,source.length);
+    for (const [i,p] of source.entries()) {
+      assert.deepEqual(audio[i].data,p.data.subarray(p.data[1]&1 ? 7 : 9));
+      assert.ok(Math.abs(audio[i].timestamp-audio[0].timestamp-(p.timestamp-source[0].timestamp))<.001);
+    }
+    assert.ok(Math.abs(audio[0].timestamp-6)<.03);
+    assert.ok(Math.abs(audio.at(-1).timestamp-7.5)<.04);
+  } finally { cut.dispose(); }
+});
+
+test('a gapped join cannot label 44.1 kHz stereo samples as the preceding 48 kHz mono track',async () => {
+  const before=changedArchives.tsrate[0].data;
+  // Keep presentation times monotonic at the join so a timestamp error cannot mask a format error.
+  const after=shiftTimestamps(changedArchives.tsrate[5].data,-127800);
+  const file=new Blob([before,after]);
+  const cut=await prepareGappedMp4(file,null,{video:{initBytes:0,segments:[
+    {start:0,end:.5,byteStart:0,byteEnd:before.length},
+    {start:.5,end:1,byteStart:before.length,byteEnd:before.length},
+    {start:1,end:1.5,byteStart:before.length,byteEnd:file.size}
+  ]}});
+  try {
+    let writes=0;
+    await assert.rejects(cut.writeTo({write(){writes++;}},new AbortController().signal,()=>{}),
+      {name:'Mp4MergeError',message:/音声.*形式/});
+    assert.equal(writes,0);
+  } finally { cut.dispose(); }
+});
+
 test('a gapped export exposes playback metadata before the first sample', async () => {
   const {file,tracks} = muxedGap();
   const cut = await prepareGappedMp4(file,null,tracks);
   try {
     const bytes = Buffer.from(await (await writePrepared(cut)).arrayBuffer());
     assert.ok(bytes.indexOf('moov') > 0 && bytes.indexOf('moov') < bytes.indexOf('mdat'));
+    assert.ok(bytes.indexOf('stco')>0 || bytes.indexOf('co64')>0);
+    assert.equal(bytes.indexOf('moof'),-1,'the surviving audio and video have complete sample tables');
   } finally { cut.dispose(); }
 });
 
@@ -224,6 +283,19 @@ test('packed audio without timing metadata cannot silently drift in a gapped exp
   delete tracks.video.programTime;
   delete tracks.audio.programTime;
   await assert.rejects(prepareGappedMp4(video,audio,tracks),/時刻情報/);
+});
+
+test('unreadable audio after a cut is a terminal media error during index preparation', async () => {
+  const {video,audio,tracks} = await packedAudioCut(5,10);
+  const start = tracks.audio.segments.at(-1).byteStart;
+  const damaged = new Blob([audio.slice(0,start),new Uint8Array(audio.size-start)]);
+  const cut = await prepareGappedMp4(video,damaged,tracks);
+  try {
+    let writes = 0;
+    await assert.rejects(cut.writeTo({write() { writes++; }},new AbortController().signal),
+      {name:'Mp4MergeError',message:/形式/});
+    assert.equal(writes,0);
+  } finally { cut.dispose(); }
 });
 
 test('an audio-only cut does not keep B-frames that depend on an omitted reference', async () => {
