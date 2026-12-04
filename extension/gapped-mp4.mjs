@@ -3,7 +3,6 @@ import {
   MPEG_TS,
   MP4,
   BlobSource,
-  EncodedPacket,
   EncodedPacketSink,
   Input,
   Mp4OutputFormat,
@@ -11,7 +10,7 @@ import {
 import { audioClockOffset, indexedJoinOutput } from './paired-mp4.mjs';
 import { Mp4MergeError, classifyMergeError } from './mp4-merge-compat.mjs';
 import { TrackTime } from './mp4-track-time.mjs';
-import { adtsFormat } from './ts-audio-hint.mjs';
+import { checkPackedStart, fillPackedSilence, packedStart, silentAac, unwrapNear } from './packed-audio.mjs';
 
 const EPSILON = 1e-6;
 const noOverlap = '映像と音声の再生時刻が重なる区間がありません。';
@@ -244,7 +243,7 @@ function* audioRanges(media, clips) {
 
 async function* selectedPackets(media, clips, kind, firstAxis, globalOrigin, signal, options, videoOnly) {
   if (media.perSegment) {
-    let lastClip, lastSourceTime = -Infinity, lastTimestamp = -Infinity;
+    let lastClip, lastSourceTime = -Infinity, lastTimestamp = -Infinity, packedOrigin, packedEnd = -Infinity;
     for (const {segment, byteEnd, wholeClip} of audioRanges(media, clips)) {
       signal.throwIfAborted();
       if (videoOnly.has(segment)) { yield {silence:segment}; continue; }
@@ -268,9 +267,21 @@ async function* selectedPackets(media, clips, kind, firstAxis, globalOrigin, sig
         const sink = new EncodedPacketSink(track);
         const first = await sink.getFirstPacket(headersOnly);
         if (!first) continue;
+        let segmentStart = segment.start;
+        if (media.format === ADTS) {
+          const stamp = await packedStart(segmentInput);
+          if (stamp !== null) {
+            packedOrigin ??= stamp-segment.start;
+            segmentStart = unwrapNear(stamp,packedOrigin+segment.start)-packedOrigin;
+            // Check the source clock before clipping. Otherwise an outlying
+            // tag could move a whole readable segment outside all saved clips.
+            checkPackedStart(segmentStart,packedEnd,first.duration,media.segments.at(-1).end);
+          }
+        }
         for await (const packet of sink.packets(undefined,undefined,options)) {
           signal.throwIfAborted();
-          const relative = segment.start + packet.timestamp - first.timestamp;
+          const relative = segmentStart + packet.timestamp - first.timestamp;
+          if (media.format === ADTS) packedEnd = relative + packet.duration;
           // A partial muxed TS segment can carry audio ahead of its EXTINF
           // boundary. Select audio at the actual retained video keyframe on
           // their common PES clock, including when several segments were lost.
@@ -307,23 +318,6 @@ async function* selectedPackets(media, clips, kind, firstAxis, globalOrigin, sig
     if (timestamp < -EPSILON) continue;
     yield { packet, timestamp };
   }
-}
-
-function silentAac(audio) {
-  const {codec,sampleRate,numberOfChannels} = audio.decoderConfig;
-  const header = audio.first.data;
-  const layout = ((header[2] & 1) << 2) | (header[3] >> 6);
-  if (codec !== 'mp4a.40.2' || adtsFormat(header) === undefined || (header[2] >> 6) !== 1 ||
-      (header[6] & 3) !== 0 || layout !== numberOfChannels || (layout !== 1 && layout !== 2) ||
-      !Number.isFinite(sampleRate) || sampleRate <= 0) {
-    throw new Mp4MergeError('途中の無音区間に続く音声を、この形式では同じ時刻に保存できません。');
-  }
-  // A 1024-sample AAC-LC frame of digital silence, encoded from zero PCM.
-  // A single-channel or channel-pair element with no coded spectral data.
-  const raw = layout === 1 ? [0,0,32,7] : [33,16,0,0,0,28];
-  const size = 7 + raw.length;
-  const bytes = new Uint8Array([255,241,header[2] & 0xfc,(layout & 3) << 6,size >> 3,((size & 7) << 5) | 31,252,...raw]);
-  return new EncodedPacket(bytes,'key',0,1024/sampleRate);
 }
 
 async function mux(video, audio, clipPlan, writer, signal, progress) {
@@ -372,12 +366,19 @@ async function mux(video, audio, clipPlan, writer, signal, progress) {
     // With no returning sound the audio track can end at its final real sample.
     trailingSilence = quiet;
   }
+  async function* outputAudio(options) {
+    if (audio?.format !== ADTS) { yield* audioFrames(options); return; }
+    async function* timed() {
+      for await (const {packet,timestamp} of audioFrames(options)) yield packet.clone({timestamp});
+    }
+    for await (const packet of fillPackedSilence(audio,timed(),signal)) yield {packet,timestamp:packet.timestamp};
+  }
   async function* audioPackets(options) {
-    for await (const item of audioFrames(options)) yield item.packet;
+    for await (const item of outputAudio(options)) yield item.packet;
   }
   const {output,image,sound} = await indexedJoinOutput(video,audio,packets(video,'video',headersOnly),audioPackets,writer,signal);
   const vi = packets(video,'video');
-  const ai = audio ? audioFrames() : null;
+  const ai = audio ? outputAudio() : null;
   let v, a;
   const videoTime = new TrackTime(), audioTime = new TrackTime();
   let maxTime = 0, lastProgress = -1;

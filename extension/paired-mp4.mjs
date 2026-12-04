@@ -3,21 +3,9 @@ import { ADTS, MPEG_TS, MP4, BlobSource, Input, EncodedPacketSink, EncodedVideoP
 import { Mp4MergeError, classifyMergeError } from './mp4-merge-compat.mjs';
 import { checkTrackDuration, TrackTime } from './mp4-track-time.mjs';
 import { adtsFormat } from './ts-audio-hint.mjs';
+import { applyPackedClock, fillPackedSilence, packedStart, wrapPeriod } from './packed-audio.mjs';
 
-const wrapPeriod = 2 ** 33 / 90000;
 const noOverlap = '映像と音声の再生時刻が重なる区間がありません。';
-
-async function packedStart(input) {
-  const value = (await input.getMetadataTags()).raw?.PRIV;
-  const owner = 'com.apple.streaming.transportStreamTimestamp';
-  for (const frame of Array.isArray(value) ? value : [value]) {
-    if (!(frame instanceof Uint8Array) || frame.length !== owner.length + 9 || frame[owner.length] !== 0) continue;
-    if (new TextDecoder().decode(frame.subarray(0, owner.length)) !== owner) continue;
-    const ticks = new DataView(frame.buffer, frame.byteOffset + owner.length + 1, 8).getBigUint64(0);
-    if (ticks < 2n ** 33n) return Number(ticks) / 90000;
-  }
-  return null;
-}
 
 async function inspect(input, kind, format) {
   const name = kind === 'video' ? '映像' : '音声';
@@ -133,13 +121,14 @@ async function mux(video, audio, offset, range, writer, signal, progress) {
     if (Number.isFinite(range.limit)) commonEnd = Math.min(range.limit,end);
   }
   async function* audioPackets(options) {
-    for await (const packet of audio.sink.packets(range.a,undefined,options)) {
+    const input = audio.sink.packets(range.a,undefined,options);
+    for await (const packet of audio.packedClock ? fillPackedSilence(audio,input,signal) : input) {
       if (packet.timestamp + offset >= commonEnd) break;
       yield packet;
     }
   }
   const {output,image,sound} = await indexedJoinOutput(video,audio,videoHeaders(),audioPackets,writer,signal);
-  const vi = video.sink.packets(range.v), ai = audio.sink.packets(range.a);
+  const vi = video.sink.packets(range.v), ai = audioPackets();
   let videoMeta = { decoderConfig: video.decoderConfig }, audioMeta = { decoderConfig: audio.decoderConfig };
   try {
     await output.start();
@@ -200,6 +189,10 @@ export async function preparePair(videoFile, audioFile, capture, live, signal) {
     const format = new Mp4OutputFormat();
     const video = await inspect(videoInput, 'video', format);
     const audio = await inspect(audioInput, 'audio', format);
+    if (audio.format === ADTS) {
+      const span = Math.max(video.end-video.first.timestamp,audio.end-audio.first.timestamp,capture.audio.duration || 0);
+      await applyPackedClock(audioFile,audio,span,signal);
+    }
     if (!live && !capture.partial) {
       video.expected = capture.video.duration;
       audio.expected = capture.audio.duration;

@@ -9,6 +9,7 @@ import {runInNewContext} from 'node:vm';
 import {exportTsAsMp4} from '../extension/mp4.mjs';
 import {preparePair} from '../extension/paired-mp4.mjs';
 import {prepareGappedMp4} from '../extension/gapped-mp4.mjs';
+import {verifyPackedPulses} from './windows-packed-sync.mjs';
 
 // Invoked by windows-media.ps1 in its own empty temporary directory.
 const [toolsDirectory, scratch, lavDirectory] = process.argv.slice(2);
@@ -236,13 +237,16 @@ async function checkColdSeeks(file) {
     assert.ok(match && Number(match[1])<size/8,'cold seek scanned too much of the '+size+' byte movie at '+seconds+' s');
     console.log('cold seek',seconds,'s:',match[1],'bytes read');
   }
-  if (lavDirectory) {
-    const streams=await ffprobe('-v','error','-show_entries','stream=time_base','-of','json',file);
-    const timescales=JSON.parse(streams.stdout).streams.map(stream=>stream.time_base);
-    const {stdout}=await execute('python',[fileURLToPath(new URL('./windows-lav-seek.py',import.meta.url)),
-      lavDirectory,path.join(scratch,file),...timescales],{windowsHide:true});
-    console.log(file,stdout.trim());
-  }
+  await checkLavSeeks(file);
+}
+
+async function checkLavSeeks(file) {
+  if (!lavDirectory) return;
+  const streams=await ffprobe('-v','error','-show_entries','stream=time_base','-of','json',file);
+  const timescales=JSON.parse(streams.stdout).streams.map(stream=>stream.time_base);
+  const {stdout}=await execute('python',[fileURLToPath(new URL('./windows-lav-seek.py',import.meta.url)),
+    lavDirectory,path.join(scratch,file),...timescales],{windowsHide:true});
+  console.log(file,stdout.trim());
 }
 
 for (const [name,seconds,rate,gop] of [['vfr-short',38,30,48],['vfr-hour',3720,10,32]]) {
@@ -264,3 +268,5 @@ for (const [name,seconds,rate,gop] of [['vfr-short',38,30,48],['vfr-hour',3720,1
   if (seconds < 60) await verifyEdgeCuts(name,movie.reference);
   console.log(name,'playback check passed');
 }
+const packedMovie=await verifyPackedPulses(ffmpeg,scratch,writeJoin);
+await checkLavSeeks(packedMovie);

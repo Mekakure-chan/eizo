@@ -2,9 +2,9 @@ import { incompletePart } from './mp4-boxes.mjs';
 
 // Packed audio can contain timestamp tags as well as AAC frames. Keep just the
 // current header, even when a tag or frame spans several network reads.
-function packedAudioReader() {
+export function packedAudioReader(onTag) {
   const header = new Uint8Array(10);
-  let used = 0, remaining = 0, hasAudio = false;
+  let used = 0, remaining = 0, frames = 0, position = 0;
   return {
     push(bytes) {
       let offset = 0;
@@ -28,17 +28,19 @@ function packedAudioReader() {
           if (header[1] !== 0x44 || header[2] !== 0x33 || header.subarray(6,10).some(n => n >= 128)) throw incompletePart();
           remaining = (header[6] << 21) | (header[7] << 14) | (header[8] << 7) | header[9];
           if (header[3] === 4 && (header[5] & 0x10)) remaining += 10; // ID3v2.4 footer
+          onTag?.(position+offset-headerSize,position+offset+remaining,frames);
         } else {
           const frameSize = ((header[3] & 3) << 11) | (header[4] << 3) | (header[5] >> 5);
           const minimum = (header[1] & 1) ? 7 : 9; // Includes the optional CRC.
           if ((header[1] & 0xf6) !== 0xf0 || frameSize < minimum) throw incompletePart();
           remaining = frameSize - headerSize;
-          if (frameSize > minimum) hasAudio = true;
+          if (frameSize > minimum) frames++;
         }
         used = 0;
       }
+      position += bytes.length;
     },
-    finish() { if (!hasAudio || used || remaining) throw incompletePart(); }
+    finish() { if (!frames || used || remaining) throw incompletePart(); return frames; }
   };
 }
 
