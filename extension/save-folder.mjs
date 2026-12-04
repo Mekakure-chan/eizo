@@ -118,6 +118,47 @@ export function acquireSaveSlot(signal) {
 
 const nameLock = 'embedded-video-saver/destination-name';
 
+export class DestinationChangedError extends Error {
+  constructor(message = '保存先のファイルが別の操作で変更されたため、上書きを中止しました。') { super(message); }
+}
+
+// A picker can resolve long before the export slot becomes available. Keep only
+// the selected revision's metadata, never a copy of the existing movie.
+export async function prepareDestination(handle) {
+  const {size,lastModified} = await handle.getFile();
+  async function unchanged(current = handle) {
+    try {
+      const file = await current.getFile();
+      return file.size === size && file.lastModified === lastModified;
+    } catch (error) {
+      if (error.name === 'NotFoundError' || error.name === 'TypeMismatchError') return false;
+      throw error;
+    }
+  }
+  async function check() {
+    if (!await unchanged()) throw new DestinationChangedError();
+  }
+  return {
+    handle, name:handle.name, size, unchanged,
+    async openWriter() {
+      let writer;
+      try { writer = await handle.createWritable({mode:'exclusive'}); }
+      catch (error) {
+        if (error.name === 'NoModificationAllowedError') throw new DestinationChangedError('保存先のファイルに書き込めません。ほかの操作で使用中の可能性があります。');
+        if (error.name === 'NotFoundError' || error.name === 'TypeMismatchError') throw new DestinationChangedError();
+        throw error;
+      }
+      try { await check(); }
+      catch (error) { await writer.abort().catch(() => {}); throw error; }
+      return writer;
+    },
+    async commit(writer) {
+      await check();
+      await writer.close();
+    }
+  };
+}
+
 export function reserveDestination(directory, filename, signal) {
   return navigator.locks.request(nameLock, { signal }, async () => {
     for (let n = 1; ; n++) {
@@ -127,17 +168,24 @@ export function reserveDestination(directory, filename, signal) {
       catch (error) {
         if (error.name === 'TypeMismatchError') continue; // This name is already a directory.
         if (error.name !== 'NotFoundError') throw error;
-        return directory.getFileHandle(name, { create: true });
+        // create:true also succeeds when another application just created the file.
+        try {
+          const destination = await prepareDestination(await directory.getFileHandle(name,{create:true}));
+          if (destination.size === 0) return destination;
+        } catch (collision) {
+          if (collision.name === 'NotFoundError') throw new Error('保存先のフォルダーまたはファイルが見つかりません。保存先を確認してください。');
+          if (collision.name !== 'TypeMismatchError') throw collision;
+        }
       }
     }
   });
 }
 
-export function removeEmptyReservation(directory, handle) {
+export function removeEmptyReservation(directory, destination) {
   return navigator.locks.request(nameLock, async () => {
-    const current = await directory.getFileHandle(handle.name);
-    if (await current.isSameEntry(handle) && (await current.getFile()).size === 0) {
-      await directory.removeEntry(handle.name);
+    const current = await directory.getFileHandle(destination.name);
+    if (destination.size === 0 && await current.isSameEntry(destination.handle) && await destination.unchanged(current)) {
+      await directory.removeEntry(destination.name);
     }
   });
 }

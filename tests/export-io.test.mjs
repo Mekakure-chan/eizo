@@ -52,7 +52,7 @@ test('long Unicode names fit the destination even with a partial marker and a du
       assert.ok(numberOfBytes(file) <= 255,'every probe and creation fits in 255 UTF-8 bytes');
       if (!occupied.has(file) && !opts?.create) throw new DOMException('missing','NotFoundError');
       if (opts?.create) { assert.ok(!occupied.has(file)); occupied.add(file); }
-      return {name:file};
+      return {name:file, getFile:async () => ({size:0,lastModified:1})};
     }};
     const signal = new AbortController().signal;
     assert.ok(name.endsWith(marker+'.mp4'));
@@ -66,7 +66,7 @@ test('long Unicode names fit the destination even with a partial marker and a du
   const literalName = '作品　 （一部）.mp4', seen = [];
   const directory = {async getFileHandle(name,options) {
     seen.push(name);
-    if (name === literalName || options?.create) return {name};
+    if (name === literalName || options?.create) return {name, getFile:async () => ({size:0,lastModified:1})};
     throw new DOMException('missing','NotFoundError');
   }};
   assert.equal((await reserveDestination(directory,literalName,new AbortController().signal)).name,'作品　 （一部） (2).mp4');
@@ -80,6 +80,16 @@ test('publishes a changing save percentage at most five times per second and res
     time=t; report(fraction);
   }
   assert.deepEqual(seen,[.14,.19,.85,.99]);
+});
+test('a removed save folder stops the name search so the next video can obtain the write slot',async t => {
+  t.mock.method(navigator.locks,'request',async (_key,_options,work) => work());
+  let attempts = 0;
+  const removed = {async getFileHandle(_name,options) {
+    if (options?.create && ++attempts > 1) throw new Error('continued scanning an unavailable directory');
+    throw new DOMException('no entry','NotFoundError');
+  }};
+  await assert.rejects(reserveDestination(removed,'movie.mp4',new AbortController().signal),/保存先のフォルダー/);
+  assert.equal(attempts,1);
 });
 function fileWithChunks(bytes,chunkSize,counts) {
   return {

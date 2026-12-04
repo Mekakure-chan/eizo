@@ -14,6 +14,7 @@ import { testUpdateRetry } from './update-retry.mjs';
 import { testRetryRecovery } from './retry-recovery.mjs';
 import { gapPreferenceKey } from '../../extension/queue.mjs';
 import { holdTestExports, testSaveLimit } from './save-limit.mjs';
+import { pauseDestination, testFolderCollision, testChangedPickedFile } from './destination-collisions.mjs';
 import { loseFinishedReply, lostReplyCases, serveDirectBody, testDirectBodies, testFinishedReply, testPickerCancel, testStaleCaptureActions } from './save-boundaries.mjs';
 import { seedFolderSetting, testFolderPermissionScope, testFolderPresets, testLostFolderReply } from './folder-presets.mjs';
 import { testBrowserCompletionRecovery, testCleanupRetry, testQueuedRecovery, testRunningProbe, testSlowPanel, testStartDelivery } from './save-recovery.mjs';
@@ -85,7 +86,7 @@ chrome.runtime.onMessage.addListener((m,s,reply)=>{if(m?.destination==='hls-engi
   removed.observe(document.body,{childList:true,subtree:true});
   frame.addEventListener('load',done,{once:true});frame.src=frame.src;return true;
  }
- reply({frames:document.querySelectorAll('iframe').length,video:!!window.partialVideoWritten,audio:!!window.partialAudioWritten});});\n(${holdTestExports.toString()})();\n(${loseFinishedReply.toString()})();`);
+ reply({frames:document.querySelectorAll('iframe').length,video:!!window.partialVideoWritten,audio:!!window.partialAudioWritten});});\n(${pauseDestination.toString()})();\n(${holdTestExports.toString()})();\n(${loseFinishedReply.toString()})();`);
 const source = {};
 const tsFixture = await readFile(path.join(project,'tests','fixtures','video-only.ts'));
 for (const kind of ['video', 'audio']) {
@@ -497,7 +498,7 @@ try {
   });
   const downloadCount = () => worker.evaluate(async () => (await chrome.downloads.search({})).length);
   const cases = process.env.HLS_TEST_CASES?.split(',') || ['playback','moduleupdate','updateretry','retryengine','retrychoice','retrysavehandoff','retryadmission','retrycancelsave','listprogress','listfilters','directinline','directpermission','slowpanel','cleanupretry','queuerecovery','fragmentcheck','segment403','gapauto637','missingtrack','shortsound',...qualityModes,...damagedModes,'listlive','listfiles','listowner','listnative','listcapture','savelimit','wildcard','exact','private','framed','framedlegacy','parallel','latefolder','repeatname','nativefilename','observedfilename','cancelpicker','singlelive','partialicon','liveoverlap','framedoff','topplayer','livestopinline','off','denied','frameddenied','ownerclosed','manual','live','publicframed', ...midTransfer,'preset','fileintegrity','nativefirst','folderpresets',
-    'detectroute','stalechoice','queueleave','queueclose','queuereload','readyroute','folderreply','folderpermissionscope','sourcefoldergrant',...lostReplyCases,'pickerabort','stalecontrols','directbody','emptysource','capturebefore','capturewaiting','captureresume','captureswitch',...tsCases,...tsRecoveryCases,'audioratechecks','silentinterlude','silentstereo','probebegin','probefetch','probequeue','probecommit','probeorphan','browsercompletion','startunsent','startack','startunavailable','panelconnection','panelreload'];
+    'detectroute','stalechoice','queueleave','queueclose','queuereload','readyroute','folderreply','folderpermissionscope','sourcefoldergrant',...lostReplyCases,'pickerabort','changedpicker','folderracefile','folderracedir','folderlatechange','folderbusyfile','folderremoved','stalecontrols','directbody','emptysource','capturebefore','capturewaiting','captureresume','captureswitch',...tsCases,...tsRecoveryCases,'audioratechecks','silentinterlude','silentstereo','probebegin','probefetch','probequeue','probecommit','probeorphan','browsercompletion','startunsent','startack','startunavailable','panelconnection','panelreload'];
   for (const mode of cases) {
     if (mode === 'playback') { await testSavedPlayback(context,base); continue; }
     if (mode === 'audioratechecks') { await testAudioRate(context,base); continue; }
@@ -576,6 +577,12 @@ try {
     }
     if (mode === 'pickerabort') {
       await testPickerCancel({context,base,top,worker,nextQueue,bytes:Buffer.concat([source.video.init,source.video.media])}); continue;
+    }
+    if (mode === 'changedpicker') {
+      await testChangedPickedFile({context,base,top,worker,nextQueue,until,bytes:Buffer.concat([source.video.init,source.video.media])}); continue;
+    }
+    if (['folderracefile','folderracedir','folderlatechange','folderbusyfile','folderremoved'].includes(mode)) {
+      await testFolderCollision({mode,context,base,top,worker,until,bytes:Buffer.concat([source.video.init,source.video.media])}); continue;
     }
     if (mode === 'stalecontrols') { await testStaleCaptureActions({context,base,top,nextQueue}); continue; }
     if (mode === 'directbody') {

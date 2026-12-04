@@ -1,7 +1,7 @@
 import { acquireRun } from './acquire-run.mjs';
 import { exportMime, exportName, finishMergeFailure, openExport, settleTsFailure, tsConversionFailure } from './queue-transfer.mjs';
 import { dropFiles, removeExport, runLock, spool } from './queue-files.mjs';
-import { acquireSaveSlot, commitStatus, folderLabel, getFolderSettings, selectedFolder, reserveDestination, removeEmptyReservation, saveProgress, saveWaitText, storageSaveText } from './save-folder.mjs';
+import { acquireSaveSlot, commitStatus, DestinationChangedError, folderLabel, getFolderSettings, selectedFolder, reserveDestination, removeEmptyReservation, saveProgress, saveWaitText, storageSaveText } from './save-folder.mjs';
 import { enginePlayer, host } from './engine-player.mjs';
 import { matchesFolderCheck } from './queue.mjs';
 import { saveSpaceWarning } from './storage-space.mjs';
@@ -55,9 +55,15 @@ async function writeDestination(page, saving, ext, folder, signal, rpc, write) {
     let file = folder ? null : output.file;
     if (!file) {
       target = folder ? 'destination' : 'temporary';
-      const handle = folder ? (reserved = await reserveDestination(folder,filename,signal)) : await spool(page.run,'export',true);
-      temporary = !folder;
-      writer = await handle.createWritable();
+      let tempHandle;
+      if (folder) {
+        reserved = await reserveDestination(folder,filename,signal);
+        writer = await reserved.openWriter();
+      } else {
+        tempHandle = await spool(page.run,'export',true);
+        temporary = true;
+        writer = await tempHandle.createWritable();
+      }
       const duration = await output.writeTo(writer,signal,saveProgress(progress => {
         void write({...saving,progress},'saving').catch(() => {});
       }));
@@ -67,8 +73,10 @@ async function writeDestination(page, saving, ext, folder, signal, rpc, write) {
       if (folder && !await write({...saving,...commitStatus},'saving')) throw new DOMException('保存が中断しました。','AbortError');
       signal.throwIfAborted();
       target = folder ? 'destination' : 'temporary';
-      await writer.close(); writer = null;
-      if (temporary) file = await handle.getFile();
+      if (reserved) await reserved.commit(writer);
+      else await writer.close();
+      writer = null;
+      if (temporary) file = await tempHandle.getFile();
     }
     if (!folder) {
       target = 'unknown';
@@ -84,6 +92,8 @@ async function writeDestination(page, saving, ext, folder, signal, rpc, write) {
         sourceDuration:saving.output.sourceDuration,duration:saving.output.duration} : {}),
       closeViewer:folder ? page.owner : null};
   } catch (error) {
+    // A different writer may still own an empty file at this name.
+    if (error instanceof DestinationChangedError) reserved = null;
     const warning = saveSpaceWarning(error, target, saving.destinationName);
     if (warning) throw new SaveSpaceError(warning, {cause:error});
     throw error;
@@ -126,8 +136,16 @@ async function save(page, ready, raw, folderOnly, tsMode, signal, rpc, write, co
       text:folder ? storageSaveText : '保存先を選ぶ前に、動画ファイルを準備しています。'};
     if (!await write(writing,phase,ext)) return;
     phase = 'saving';
+    async function exportToDestination(state, format) {
+      try { return await writeDestination(page,state,format,folder,signal,rpc,write); }
+      catch (error) {
+        if (!folder || !(error instanceof DestinationChangedError)) throw error;
+        signal.throwIfAborted();
+        if (await write(state,'saving',format)) return writeDestination(page,state,format,folder,signal,rpc,write);
+      }
+    }
     try {
-      saved = await writeDestination(page,writing,ext,folder,signal,rpc,write);
+      saved = await exportToDestination(writing,ext);
     } catch (error) {
       const reason = tsConversionFailure(ready.output,ext,error);
       if (!reason) throw error;
@@ -139,7 +157,7 @@ async function save(page, ready, raw, folderOnly, tsMode, signal, rpc, write, co
       ready = {...ready,tsFallback:'auto',output:originalTsOutput(ready.output)};
       const rawSave = {...writing,tsFallback:'auto',output:ready.output,text:'取得済みの動画を元のTS形式で保存しています。'};
       if (!await write(rawSave,phase,ext)) return;
-      saved = await writeDestination(page,rawSave,'ts',folder,signal,rpc,write);
+      saved = await exportToDestination(rawSave,'ts');
     }
   } catch (error) {
     if (await finishMergeFailure(page.run,error,ready.output.omittedRanges,next => write(next,'saving'))) return;

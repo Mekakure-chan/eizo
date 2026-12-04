@@ -10,7 +10,7 @@ import { stageFile } from './staging.mjs';
 import { isStorageFull, saveSpaceWarning } from './storage-space.mjs';
 import { capturePair } from './renditions.mjs';
 import { hlsFetchFor } from './page-request.mjs';
-import { acquireSaveSlot, commitStatus, saveWaitText, storageSaveText } from './save-folder.mjs';
+import { acquireSaveSlot, commitStatus, prepareDestination, saveWaitText, storageSaveText } from './save-folder.mjs';
 
 const $ = id => document.getElementById(id);
 const viewId = new URLSearchParams(location.search).get('stream');
@@ -180,11 +180,11 @@ async function exportFile(ext) {
     const metadata = ext === 'ts' ? originalTsOutput(result) : result;
     const suggestedName = safeName(job.label,ext,metadata);
     const output = await showSaveFilePicker({ suggestedName,
-      types: [{ description: ext.toUpperCase() + ' 動画', accept: { [ext === 'mp4' ? 'video/mp4' : 'video/mp2t']: ['.' + ext] } }] });
+      types: [{ description: ext.toUpperCase() + ' 動画', accept: { [ext === 'mp4' ? 'video/mp4' : 'video/mp2t']: ['.' + ext] } }] }).then(prepareDestination);
     say(saveWaitText);
     releaseSlot = await acquireSaveSlot(signal);
     signal.throwIfAborted();
-    writer = await output.createWritable();
+    writer = await output.openWriter();
     progress(0);
     if (pair) {
       say('映像と音声をMP4にまとめてストレージに保存しています。');
@@ -204,7 +204,7 @@ async function exportFile(ext) {
     signal.throwIfAborted();
     actions();
     say(commitStatus.text);
-    await writer.close();
+    await output.commit(writer);
     writer = null;
     say('保存しました。 ' + output.name + (metadata.duration > 0 ? '（' + timeLabel(metadata.duration) + '）' : ''));
     result = null;

@@ -5,7 +5,7 @@ import { checkWholeHelper, downloadWhole, nativePermission } from './whole.mjs';
 import { hlsFetchFor } from './page-request.mjs';
 import { isStorageFull } from './storage-space.mjs';
 import { recordFormats, recordMime, recordVideo } from './recording.mjs';
-import { acquireSaveSlot, commitStatus, saveWaitText, storageSaveText } from './save-folder.mjs';
+import { acquireSaveSlot, commitStatus, prepareDestination, saveWaitText, storageSaveText } from './save-folder.mjs';
 
 const $ = id => document.getElementById(id);
 const extensionName = chrome.runtime.getManifest().name;
@@ -112,13 +112,13 @@ async function save() {
   controller = new AbortController();
   const { signal } = controller;
   try {
-    const handle = await showSaveFilePicker({ suggestedName: safeName(job.label, ext),
-      types: [{ description: ext.toUpperCase() + ' 動画', accept: { [mime]: ['.' + ext] } }] });
+    const destination = await showSaveFilePicker({ suggestedName: safeName(job.label, ext),
+      types: [{ description: ext.toUpperCase() + ' 動画', accept: { [mime]: ['.' + ext] } }] }).then(prepareDestination);
     actions('cancel');
     say(saveWaitText);
     releaseSlot = await acquireSaveSlot(signal);
     signal.throwIfAborted();
-    writer = await handle.createWritable();
+    writer = await destination.openWriter();
     say(isRecord ? '動画のタブに接続しています…' : storageSaveText);
     let duration, interruption, sourceReadError;
     if (isWhole) {
@@ -161,10 +161,10 @@ async function save() {
     signal.throwIfAborted();
     actions();
     say(commitStatus.text);
-    await writer.close();
+    await destination.commit(writer);
     writer = null;
     $('progress').hidden = true;
-    const saved = handle.name + (duration ? '（' + timeLabel(duration) + '）' : '');
+    const saved = destination.name + (duration ? '（' + timeLabel(duration) + '）' : '');
     if (interruption) {
       say('取得済みの区間まで保存しました。 ' + saved + '　' + interruption, true);
       if (sourceReadError && Number.isInteger(job.tabId)) actions('rescan', 'capture');

@@ -10,7 +10,7 @@ import { allEntries, detachedState, gapPreferenceKey, listWorkerKey, managerSend
 import { exportMedia, exportName, finishMergeFailure, sizeLabel } from './queue-transfer.mjs';
 import { cleanQueueFiles, dropFiles, releaseManager, runLock } from './queue-files.mjs';
 import { recordFormats } from './recording.mjs';
-import { acquireSaveSlot, commitStatus, saveProgress, saveWaitText, storageSaveText } from './save-folder.mjs';
+import { acquireSaveSlot, commitStatus, prepareDestination, saveProgress, saveWaitText, storageSaveText } from './save-folder.mjs';
 
 const $ = id => document.getElementById(id);
 const id = new URLSearchParams(location.search).get('q');
@@ -346,7 +346,7 @@ async function save(raw) {
     const picking = new Promise((resolve,reject) => {
       cancelPicker = () => reject(controller.signal.reason);
       controller.signal.addEventListener('abort',cancelPicker,{once:true});
-      showSaveFilePicker({suggestedName:filename}).then(resolve,reject);
+      showSaveFilePicker({suggestedName:filename}).then(prepareDestination).then(resolve,reject);
     });
     picking.catch(() => {});
     if (!await writeState(id, page.run, { ...ready, phase:'saveQueued', saveStage:'choosing', text:'保存先を選んでいます…', progress:null }, 'ready')) return;
@@ -359,7 +359,7 @@ async function save(raw) {
       const saving = {...ready,phase:'saving',saveStage:null,progressDetail:null,text:storageSaveText};
       if (!await writeState(id,page.run,{...saving,progress:0},phase)) return;
       phase = 'saving';
-      writer = await destination.createWritable();
+      writer = await destination.openWriter();
       const duration = await exportMedia(page.run, ext, writer, controller.signal, saveProgress(progress => {
         void writeState(id,page.run,{...saving,progress},'saving').catch(notice);
       }));
@@ -367,7 +367,7 @@ async function save(raw) {
       controller.signal.throwIfAborted();
       if (!await writeState(id,page.run,{...saving,...commitStatus},'saving')) throw new DOMException('保存が中断しました。','AbortError');
       controller.signal.throwIfAborted();
-      await writer.close();
+      await destination.commit(writer);
       writer = null;
       if (await writeState(id,page.run,{...ready,output:saving.output,phase:'saved',text:destination.name + ' を保存しました。',progress:null},phase)) {
         await dropFiles(page.run).catch(() => {});
