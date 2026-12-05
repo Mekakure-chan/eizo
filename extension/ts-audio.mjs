@@ -179,15 +179,15 @@ export class NormalizedAac {
     table.set(this.table);
     view(probe.findBox(trak,['mdia','mdhd'])[0]).setUint32(12,rate);
     const video = trackFragments(event.data,probe.findBox).filter(fragment => fragment.id !== id).map(fragment => fragment.bytes);
-    const packets = [], until = Math.round(clock.audioEnd*rate/90000);
+    const packets = [];
     // Put the AAC packet covering the next source boundary in that fragment.
     // Otherwise a seek to its keyframe can select the preceding moof for audio.
-    const nextStart = clock.nextAudioStart === undefined ? Infinity : Math.round(clock.nextAudioStart*rate/90000);
+    const boundary = Math.round((clock.nextAudioStart ?? clock.audioEnd)*rate/90000);
+    const lastPacketStart = boundary-(clock.nextAudioStart === undefined ? 1 : framesPerPacket);
     for (;;) {
       this.check();
       this.next ??= await this.packets.next();
-      if (this.next.done) break;
-      if (!final && (this.next.value.at >= until || this.next.value.at+framesPerPacket > nextStart)) break;
+      if (this.next.done || (!final && this.next.value.at > lastPacketStart)) break;
       const packet = this.next.value;
       this.next = null;
       // Some encoders expose whole priming packets before the input timestamp.

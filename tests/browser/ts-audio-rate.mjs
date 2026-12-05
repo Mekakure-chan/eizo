@@ -114,9 +114,11 @@ export async function testAudioOverlap(context,base) {
       const root = await navigator.storage.getDirectory(), blocks = parts.map(b=>Uint8Array.from(b));
       const drawing = new OffscreenCanvas(1,1).getContext('2d',{willReadFrequently:true});
       const results = [];
-      for (const [count,group,forced] of [[1,1,false],[48,12,true],[48,1,false],[48,12,false]]) {
-        const file = new Blob(blocks.slice(0,count)), ends = [];
-        for (let i=group;i<=count;i+=group) ends.push(i*blocks[0].length);
+      for (const [count,group,forced,short] of [[1,1,false],[48,12,true],[48,1,false],[48,12,false],[48,12,true,true]]) {
+        // Removing the final one-packet PES leaves a small gap instead of an overlap.
+        const parts=blocks.slice(0,count).map(b=>short ? b.subarray(0,-188) : b);
+        const file = new Blob(parts), ends = [];
+        for (let i=group;i<=count;i+=group) ends.push(i*parts[0].length);
         const handle = await root.getFileHandle('overlap-verification.mp4',{create:true});
         const sink = await handle.createWritable();
         let restarts=0;
