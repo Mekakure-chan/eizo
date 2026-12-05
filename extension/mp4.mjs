@@ -1,4 +1,4 @@
-import { writeMediaBlocks } from './media.mjs';
+import { timeLabel, writeMediaBlocks } from './media.mjs';
 import { TrackTime } from './mp4-track-time.mjs';
 import { Mp4MergeError } from './mp4-merge-error.mjs';
 import { TsDescriptions } from './mp4-descriptions.mjs';
@@ -130,26 +130,33 @@ function updateFragments(data, tracks, ticks, find, part, delays) {
   }
 }
 
-class AudioFormatChange extends Mp4MergeError {}
+class AudioConversionNeeded extends Mp4MergeError {}
 
 // mux.js writes 1024 decoded samples per AAC packet, regardless of the source
 // DTS. Carry the fractional remainder across HLS segments before writing mdat.
 function tsAudioClock(duration,signal) {
-  let origin, previous, count=0, format;
+  let origin, previous, previousStart, count=0, format;
   return (frames,track,audio) => {
     const {rate,channels,profile}=audio, step=90000*1024/rate;
     const layout=rate+'/'+channels+'/'+profile;
     if (audio.varies || !(step>0) || profile!==2) { origin=undefined; return; }
-    if (origin===undefined || layout!==format || frames[0].dts<=previous) {
+    const start=frames[0].dts;
+    // An advancing segment can still overlap the last packet of its predecessor.
+    if (origin===undefined || layout!==format || start<=previousStart) {
       origin=frames[0].dts;
       previous=origin-step;
       count=0;
       format=layout;
     }
+    previousStart=start;
     let padded, silence;
     for (let i=0;i<frames.length;i++) {
       const frame=frames[i], gap=frame.dts-previous-step;
       const balance=frame.dts-origin-count*step;
+      if (balance < -step-1) {
+        const span=duration>0 ? '（予定 '+timeLabel(duration)+'）' : '';
+        throw new AudioConversionNeeded('音声の再生時刻が重なっています'+span+'。');
+      }
       const missing=Math.round((balance+1)/step);
       if (gap>1 && missing>0) {
         const tolerance=Math.max(2,Math.min(10,duration*.01))*90000;
@@ -206,12 +213,15 @@ async function* tsSegments(file, ends, duration, signal, {audioOnly=false,finalP
   }});
   const timeline = tsTimeline(muxer);
   let consumed = 0, segment = 0, cadence;
-  function finish(previous) {
+  function finish(previous,nextTiming) {
     const {segment,part,timing,events,audio} = previous;
     const final = segment === ends.length-1;
     if (final && cadence) timeline.repairTail(timing,events,cadence,finalPartDuration);
     try {
-      return {segment,part,events,audio,clock:timeline.advance(timing,part,audio)};
+      const clock=timeline.advance(timing,part,audio);
+      const nextStart=nextTiming?.get('audio')?.start.dts;
+      if (nextStart>timing.get('audio')?.start.dts) clock.nextAudioStart=nextStart+clock.offset;
+      return {segment,part,events,audio,clock};
     } catch (error) {
       if (final && error instanceof InvalidSegmentDuration) {
         if (checkPrefix) timeline.verify(duration-finalPartDuration);
@@ -243,11 +253,12 @@ async function* tsSegments(file, ends, duration, signal, {audioOnly=false,finalP
         muxer.flush();
         if (!emitted) throw new Mp4MergeError(part + 'から映像も音声も読み取れませんでした。');
         // Wait one boundary for the next actual DTS before writing this segment.
-        if (pending) yield finish(pending);
+        const timing=timeline.collect();
+        if (pending) yield finish(pending,timing);
         if (finalPartDuration > 0 && segment === ends.length-2) {
           cadence = precedingCadence(events);
         }
-        pending = {segment,part,timing:timeline.collect(),events,audio};
+        pending = {segment,part,timing,events,audio};
         events = [];
         emitted = false;
         audio = undefined;
@@ -308,7 +319,7 @@ async function writeTsMovie(file, ends, duration, writer, signal, progress, norm
       firstAudio ??= {rate:audio.rate,channels:audio.channels,profile:audio.profile};
       if (audio.varies || audio.rate !== firstAudio.rate || audio.channels !== firstAudio.channels || audio.profile !== firstAudio.profile) {
         const describe = (rate,channels) => rate + ' Hz・' + channels + ' ch';
-        throw new AudioFormatChange(part + 'で音声の設定が切り替わりました（' + describe(firstAudio.rate,firstAudio.channels) +
+        throw new AudioConversionNeeded(part + 'で音声の設定が切り替わりました（' + describe(firstAudio.rate,firstAudio.channels) +
           ' → ' + describe(audio.changedRate ?? audio.rate,audio.changedChannels ?? audio.channels) + '）。');
       }
     }
@@ -394,14 +405,14 @@ export async function exportTsAsMp4(file, ends, duration, writer, signal, progre
   if (!mixedAudio) {
     try { return await writeTsMovie(file,ends,duration,writer,signal,value => { initialProgress = value; progress(value); },null,finalPartDuration); }
     catch (error) {
-      if (!(error instanceof AudioFormatChange)) throw error;
+      if (!(error instanceof AudioConversionNeeded)) throw error;
       reason = error.message;
     }
   }
   if (typeof AudioEncoder !== 'function' || typeof OfflineAudioContext !== 'function') {
-    throw new Mp4MergeError(reason + 'この環境ではAAC音声を一定の周波数に変換できません。');
+    throw new Mp4MergeError(reason + 'この環境ではAAC音声を変換できません。');
   }
-  const {NormalizedAac} = await import('./ts-audio.mjs');
+  const {NormalizedAac} = await import('./ts-audio.mjs?v=2');
   const normalizer = new NormalizedAac(tsSegments(file,ends,duration,signal,{audioOnly:true,finalPartDuration}),signal);
   try {
     if (!mixedAudio) {

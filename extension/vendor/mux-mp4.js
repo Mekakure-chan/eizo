@@ -5445,6 +5445,8 @@
         this.trigger('data', {
           pts: packet.pts + frameNum * adtsFrameDuration,
           dts: packet.dts + frameNum * adtsFrameDuration,
+          // The first frame carries the PES clock. Later timestamps are inferred.
+          pesStart: frameNum === 0,
           sampleCount: sampleCount,
           audioobjecttype: (buffer[i + 2] >>> 6 & 0x03) + 1,
           channelcount: (buffer[i + 2] & 1) << 2 | (buffer[i + 3] & 0xc0) >>> 6,

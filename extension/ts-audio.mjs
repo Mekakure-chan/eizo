@@ -85,7 +85,7 @@ export class NormalizedAac {
     this.base ??= start;
     this.cursor ??= start;
     const gap = start-this.cursor;
-    if (gap > 2*rate) throw new Mp4MergeError(part+'で音声の再生時刻が大きく飛んでいます。');
+    if (Math.abs(gap) > 2*rate) throw new Mp4MergeError(part+'で音声の再生時刻が大きく飛んでいます。');
     if (gap > 0) await this.submit(new Float32Array(gap*channels),gap);
     const length = end-this.cursor;
     if (length <= 0) return; // Adjacent source segments can overlap by an AAC packet.
@@ -132,9 +132,15 @@ export class NormalizedAac {
     for await (const {audio,clock,part} of this.segments) {
       if (!audio) continue;
       let seconds = clock.audioStart/90000;
+      const sourceStart = audio.frames[0].dts;
+      // Only the first frame of each PES has an independent timestamp. Older
+      // muxers also provide reliable inferred times when the rate is constant.
+      const sourceTime = frame => (frame.pesStart || (frame.pesStart === undefined && !audio.varies)) && Number.isFinite(frame.dts)
+        ? (clock.audioStart+(frame.dts-sourceStart))/90000 : undefined;
       for (let i=0;i<audio.frames.length;) {
         this.check();
         const first = audio.frames[i];
+        seconds = sourceTime(first) ?? seconds;
         const format = {sampleRate:first.samplerate || audio.rate,channelCount:first.channelcount || audio.channels,
           profile:first.audioobjecttype || audio.profile,index:first.samplingfrequencyindex ?? audio.index};
         let end = i+1;
@@ -142,6 +148,8 @@ export class NormalizedAac {
           const next = audio.frames[end];
           if (next.samplerate && (next.samplerate !== format.sampleRate || next.channelcount !== format.channelCount ||
               next.audioobjecttype !== format.profile)) break;
+          const anchor = sourceTime(next);
+          if (anchor !== undefined && Math.abs(anchor-(seconds+(end-i)*framesPerPacket/format.sampleRate)) > 1.01/90000) break;
           end++;
         }
         const nextSeconds = seconds+(end-i)*framesPerPacket/format.sampleRate;
@@ -172,10 +180,14 @@ export class NormalizedAac {
     view(probe.findBox(trak,['mdia','mdhd'])[0]).setUint32(12,rate);
     const video = trackFragments(event.data,probe.findBox).filter(fragment => fragment.id !== id).map(fragment => fragment.bytes);
     const packets = [], until = Math.round(clock.audioEnd*rate/90000);
+    // Put the AAC packet covering the next source boundary in that fragment.
+    // Otherwise a seek to its keyframe can select the preceding moof for audio.
+    const nextStart = clock.nextAudioStart === undefined ? Infinity : Math.round(clock.nextAudioStart*rate/90000);
     for (;;) {
       this.check();
       this.next ??= await this.packets.next();
-      if (this.next.done || (!final && this.next.value.at >= until)) break;
+      if (this.next.done) break;
+      if (!final && (this.next.value.at >= until || this.next.value.at+framesPerPacket > nextStart)) break;
       const packet = this.next.value;
       this.next = null;
       // Some encoders expose whole priming packets before the input timestamp.

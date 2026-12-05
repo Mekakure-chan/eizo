@@ -255,9 +255,35 @@ async function indexedMovie(blocks, duration, finalPartDuration) {
   return bytes.subarray(0,size);
 }
 
+// Repeating an independently encoded half-second clip also repeats its AAC
+// priming. For lossless-remux tests, give the original pictures a continuous
+// soundtrack. This fixture has one 48 kHz AAC frame per TS packet on PID 257.
+async function withContinuousAudio(blocks,durations) {
+  const pulse = await readFile(new URL('./fixtures/overlapping-pulse.ts',import.meta.url));
+  const packets = bytes => Array.from({length:bytes.length/188},(_,i)=>bytes.subarray(i*188,(i+1)*188));
+  const isAudio = p => (p[1]&31)*256+p[2] === 257;
+  const frames = packets(pulse).filter(isAudio);
+  assert.equal(frames.length,47);
+  let sample=0, end=0;
+  return blocks.map((block,i) => {
+    const output = packets(block).filter(p=>!isAudio(p));
+    end+=durations[i]*90000;
+    while (sample*1920<Math.round(end)) {
+      const source=sample%frames.length;
+      // The original pictures begin at 127920 ticks; the pulse fixture starts at zero.
+      const packet=shiftTimestamps(frames[source],127920+(sample-source)*1920);
+      packet[3]=(packet[3]&240)|(sample%16);
+      output.push(packet);
+      sample++;
+    }
+    return Buffer.concat(output);
+  });
+}
+
 test('a one-frame HLS ending retains the last picture and AAC samples with their original playback time',async () => {
   // The last TS has one red H.264 frame at 10 fps and six AAC packets.
-  const tail = shiftTimestamps(await readFile(new URL('./fixtures/one-frame-tail.ts',import.meta.url)),135000);
+  // Align the new encoder's priming packet with the preceding audio.
+  const tail = shiftTimestamps(await readFile(new URL('./fixtures/one-frame-tail.ts',import.meta.url)),135000,135000+1920);
   const bytes = await indexedMovie([ts,tail],1.6,.1);
   const input = new Input({formats:[MP4],source:new BlobSource(new Blob([bytes]))});
   try {
@@ -281,7 +307,8 @@ test('segment 1773 keeps the final frame and indexes the full preceding programm
   const parts = Array.from({length:1772},(_,i)=>shiftTimestamps(prefix,i*45000));
   const tail = await readFile(new URL('./fixtures/one-frame-tail.ts',import.meta.url));
   parts.push(shiftTimestamps(tail,1772*45000));
-  const bytes = await indexedMovie(parts,886.1,.1);
+  const durations = parts.map((_,i)=>i===parts.length-1 ? .1 : .5);
+  const bytes = await indexedMovie(await withContinuousAudio(parts,durations),886.1,.1);
   assert.equal(bytes.readUInt16BE(bytes.indexOf('sidx')+34),1773);
   const input = new Input({formats:[MP4],source:new BlobSource(new Blob([bytes]))});
   try {
@@ -306,7 +333,7 @@ test('a copied sample duration cannot establish the frame rate at a variable-rat
   const at = videoStarts.at(-1);
   previous.set(shiftTimestamps(previous.subarray(at,at+188),-4500),at);
   const frame = await mp4Fixture('one-frame-tail.ts');
-  const last = shiftTimestamps(frame,135000), file = new Blob([previous,last]);
+  const last = shiftTimestamps(frame,135000,135000+1920), file = new Blob([previous,last]);
   await assert.rejects(indexedMovie([previous,last],1.55,.05),/終了時刻/);
   const plan = await prepareTsArchive(file,{bytes:file.size,ends:[previous.length,file.size],duration:1.55,finalPartDuration:.05},new AbortController().signal);
   assert.deepEqual(plan.ends,[previous.length]);
@@ -446,7 +473,7 @@ test('an AAC clock gap smaller than a packet preserves sample times and the seek
 });
 
 test('a resolution switch at segment six keeps every sample and selects the correct description when the old size returns', async () => {
-  const blocks = changedArchives.tschange.map(part => part.data);
+  const blocks = await withContinuousAudio(changedArchives.tschange.map(part => part.data),Array(7).fill(.5));
   const bytes = await indexedMovie(blocks,3.5);
   const {probe,Transmuxer} = globalThis.muxjs, find = probe.findBox;
   const source = new Transmuxer({remux:true}), samples = new Map(), saved = new Map();
@@ -492,9 +519,16 @@ test('an initially video-only programme can introduce audio at segment six witho
 
 test('without an AAC encoder a sample-rate switch clearly fails before publishing a wrong-pitch MP4', async () => {
   const source = await readFile(new URL('./fixtures/blue-tone-44100.ts',import.meta.url));
-  const blocks = changedArchives.tschange.map(part => part.data);
+  const blocks = await withContinuousAudio(changedArchives.tschange.map(part => part.data),Array(7).fill(.5));
   blocks[5] = shiftTimestamps(source,5*45000);
   await assert.rejects(indexedMovie(blocks,3.5),{name:'Mp4MergeError',message:/6\/7 区間目.*48000 Hz.*44100 Hz.*変換できません/});
+});
+
+test('without an AAC encoder accumulating audio overlaps cannot silently produce a late soundtrack', async () => {
+  const pulse = await readFile(new URL('./fixtures/overlapping-pulse.ts',import.meta.url));
+  // Each one-second picture is accompanied by 47 AAC packets (1.002667 s).
+  const blocks = Array.from({length:48},(_,i) => shiftTimestamps(pulse,i*90000));
+  await assert.rejects(indexedMovie(blocks,48,1),{name:'Mp4MergeError',message:/音声.*重な/});
 });
 
 test('adding audio after five identical TS clock resets does not overlap the previous video segment', async () => {

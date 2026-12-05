@@ -113,13 +113,18 @@ export async function testTail({mode,context,base,top,worker,until,startFromTool
       assert.equal(await row.locator('[data-state="saved"]').innerText(),omitted?'保存済み（欠損あり）':'保存済み');
       const input = new Input({formats:[MP4],source:new BlobSource(new Blob([Uint8Array.from(files[name])]))});
       try {
-        // The reference transmux produces 71, 72 and 6 AAC packets respectively.
-        for (const [kind,count] of [['video',omitted?30:31],['audio',omitted?143:149]]) {
+        // Each independently encoded TS repeats 1920 ticks of AAC priming.
+        // Use the final source timestamp plus its decoded samples, counting the overlap once.
+        const lastAudioStart=((omitted ? 135000 : 270000)-1920)/90000;
+        const samples=Math.round(lastAudioStart*48000)+(omitted ? 72 : 6)*1024;
+        for (const [kind,count] of [['video',omitted?30:31],['audio',Math.ceil(samples/1024)]]) {
           const track=(await input.getTracks()).find(t=>t.type===kind);
           const packets=[];
           for await (const packet of new EncodedPacketSink(track).packets()) packets.push(packet);
           assert.equal(packets.length,count);
-          assert.ok(Math.abs(packets.at(-1).timestamp+packets.at(-1).duration-(omitted?3:3.1))<.05);
+          const end=packets.at(-1).timestamp+packets.at(-1).duration;
+          if (kind==='audio') assert.ok(Math.abs(end-samples/48000)<=1/48000,'audio end '+end);
+          else assert.ok(Math.abs(end-(omitted?3:3.1))<.001);
         }
       } finally { input.dispose(); }
       if (omitted) assert.match(await row.innerText(),/3\/3 区間目/);
