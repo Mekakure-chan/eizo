@@ -4,6 +4,7 @@ import { Mp4MergeError } from './mp4-merge-error.mjs';
 import { TsDescriptions } from './mp4-descriptions.mjs';
 import { indexCapacity, PendingFragment, seekRanges, segmentIndexes } from './mp4-index.mjs';
 import {precedingCadence, repairFinalFrame, setBoundaryDuration} from './ts-tail.mjs';
+import {silentAacData} from './aac-silence.mjs';
 
 // Keep the public names used by already shipped queues.
 export { Mp4MergeError, classifyMergeError } from './mp4-merge-error.mjs';
@@ -131,9 +132,58 @@ function updateFragments(data, tracks, ticks, find, part, delays) {
 
 class AudioFormatChange extends Mp4MergeError {}
 
-async function* tsSegments(file, ends, duration, signal, {audioOnly=false,finalPartDuration=0,checkPrefix=false} = {}) {
+// mux.js writes 1024 decoded samples per AAC packet, regardless of the source
+// DTS. Carry the fractional remainder across HLS segments before writing mdat.
+function tsAudioClock(duration,signal) {
+  let origin, previous, count=0, format;
+  return (frames,track,audio) => {
+    const {rate,channels,profile}=audio, step=90000*1024/rate;
+    const layout=rate+'/'+channels+'/'+profile;
+    if (audio.varies || !(step>0) || profile!==2) { origin=undefined; return; }
+    if (origin===undefined || layout!==format || frames[0].dts<=previous) {
+      origin=frames[0].dts;
+      previous=origin-step;
+      count=0;
+      format=layout;
+    }
+    let padded, silence;
+    for (let i=0;i<frames.length;i++) {
+      const frame=frames[i], gap=frame.dts-previous-step;
+      const balance=frame.dts-origin-count*step;
+      const missing=Math.round((balance+1)/step);
+      if (gap>1 && missing>0) {
+        const tolerance=Math.max(2,Math.min(10,duration*.01))*90000;
+        if (gap>tolerance && (!(duration>0) || frame.dts-origin>duration*90000+tolerance)) {
+          throw new Mp4MergeError('音声の再生時刻が途中で大きく飛んでいるため、映像と同期できません。');
+        }
+        silence??=silentAacData(channels);
+        if (!silence) {
+          throw new Mp4MergeError('途中の無音区間に続く音声を、この形式では同じ時刻に保存できません。');
+        }
+        padded??=frames.slice(0,i);
+        if (!i) track.baseMediaDecodeTime=Math.max(0,track.baseMediaDecodeTime-missing*1024);
+        for (let j=0;j<missing;j++) {
+          signal.throwIfAborted();
+          const dts=frame.dts-(missing-j)*step;
+          padded.push({...frame,data:silence,dts,pts:dts});
+        }
+        count+=missing;
+      }
+      padded?.push(frame);
+      previous=frame.dts;
+      count++;
+    }
+    if (padded) {
+      frames.length=0;
+      for (const frame of padded) frames.push(frame);
+    }
+  };
+}
+
+async function* tsSegments(file, ends, duration, signal, {audioOnly=false,finalPartDuration=0,checkPrefix=false,padAudio=false} = {}) {
   const {Transmuxer} = globalThis.muxjs;
   let events = [], audio, emitted = false, pending;
+  const alignAudio=padAudio && tsAudioClock(duration,signal);
   const muxer = new Transmuxer({remux:true,keepOriginalTimestamps:false,continuousArchive:true,onArchiveVideoDuration(estimated, measured) {
     const video = pending?.timing.get('video');
     if (!video || (pending.events.length && !setBoundaryDuration(pending.events,estimated,measured))) return;
@@ -141,10 +191,18 @@ async function* tsSegments(file, ends, duration, signal, {audioOnly=false,finalP
   },onAudioFrames(frames,track) {
     const first = frames.find(frame => frame.samplerate) || track;
     const rate = first.samplerate, channels = first.channelcount, profile = first.audioobjecttype;
-    const different = frames.find(frame => frame.samplerate && (frame.samplerate !== rate ||
-      frame.channelcount !== channels || frame.audioobjecttype !== profile));
+    let different;
+    for (const frame of frames) {
+      if (frame.sampleCount !== undefined && frame.sampleCount !== 1024) {
+        throw new Mp4MergeError('TSの音声フレームの長さを確認できず、映像と同期できません。');
+      }
+      if (frame.samplerate && (frame.samplerate !== rate || frame.channelcount !== channels || frame.audioobjecttype !== profile)) {
+        different ??= frame;
+      }
+    }
     audio = {frames,rate,channels,profile,index:first.samplingfrequencyindex,varies:!!different,
       changedRate:different?.samplerate,changedChannels:different?.channelcount};
+    if (alignAudio) alignAudio(frames,track,audio);
   }});
   const timeline = tsTimeline(muxer);
   let consumed = 0, segment = 0, cadence;
@@ -245,7 +303,7 @@ async function writeTsMovie(file, ends, duration, writer, signal, progress, norm
     outputPosition += fragment.size;
     entries.push({size:fragment.size,times:fragment.times,accessible:fragment.accessible});
   }
-  for await (const {segment,part,events,audio,clock} of tsSegments(file,ends,duration,signal,{finalPartDuration})) {
+  for await (const {segment,part,events,audio,clock} of tsSegments(file,ends,duration,signal,{finalPartDuration,padAudio:!normalizer})) {
     if (audio && !normalizer) {
       firstAudio ??= {rate:audio.rate,channels:audio.channels,profile:audio.profile};
       if (audio.varies || audio.rate !== firstAudio.rate || audio.channels !== firstAudio.channels || audio.profile !== firstAudio.profile) {

@@ -23,6 +23,9 @@ export function mp4StatusText(state) {
 // Only known media validation errors are terminal. Disk errors and cancellation
 // can pass through the same muxer and must keep their original recovery behavior.
 export function classifyMergeError(error) {
+  if (error?.name === 'UnsupportedAdtsBlockCountError') {
+    return new Mp4MergeError('TSの音声フレームの長さを確認できず、映像と同期できません。',{cause:error});
+  }
   if (error?.name === 'UnsupportedInputFormatError') {
     return new Mp4MergeError('取得したデータの形式を読み取れません。', {cause:error});
   }

@@ -3,7 +3,8 @@ import { ADTS, MPEG_TS, MP4, BlobSource, Input, EncodedPacketSink, EncodedVideoP
 import { Mp4MergeError, classifyMergeError } from './mp4-merge-compat.mjs';
 import { checkTrackDuration, TrackTime } from './mp4-track-time.mjs';
 import { adtsFormat } from './ts-audio-hint.mjs';
-import { applyPackedClock, fillPackedSilence, packedStart, wrapPeriod } from './packed-audio.mjs';
+// A running queue can still have the smaller 1.6.43 module at the unversioned URL.
+import { aacFrameDuration, applyPackedClock, fillPackedSilence, packedStart, wrapPeriod } from './packed-audio.mjs?v=2';
 
 const noOverlap = '映像と音声の再生時刻が重なる区間がありません。';
 
@@ -61,7 +62,12 @@ async function clip(video, audio, offset, live, partial) {
   }
   if (live && v.timestamp > audioStart + preroll) {
     a = await audio.sink.getPacket(v.timestamp - offset);
-    if (!a) throw new Mp4MergeError(noOverlap);
+    // getPacket returns the preceding sample even when the picture starts
+    // inside a silent interval. Keep it only if it reaches the first picture.
+    if (a && a.timestamp + offset + (aacFrameDuration(audio) || a.duration) < v.timestamp - 1/90000) {
+      a = await audio.sink.getNextPacket(a);
+    }
+    if (!a || a.timestamp + offset >= commonEnd) throw new Mp4MergeError(noOverlap);
   }
   const origin = Math.min(v.timestamp, a.timestamp + offset);
   const end = partial ? commonEnd : Math.max(video.end, audio.end + offset);
@@ -122,7 +128,9 @@ async function mux(video, audio, offset, range, writer, signal, progress) {
   }
   async function* audioPackets(options) {
     const input = audio.sink.packets(range.a,undefined,options);
-    for await (const packet of audio.packedClock ? fillPackedSilence(audio,input,signal) : input) {
+    const span = audio.expected || video.end-video.first.timestamp;
+    const packets = audio.format === ADTS && !audio.packedClock ? input : fillPackedSilence(audio,input,signal,span);
+    for await (const packet of packets) {
       if (packet.timestamp + offset >= commonEnd) break;
       yield packet;
     }

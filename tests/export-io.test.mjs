@@ -216,6 +216,23 @@ test('a forward TS clock jump cannot leave a two-minute pause in a 1.5-second ar
     {name:'Mp4MergeError', message:/時刻/});
 });
 
+test('a final TS audio packet declaring two raw blocks cannot be timed as one AAC frame',async () => {
+  const bytes=Buffer.from(ts), header=bytes.lastIndexOf(Buffer.from('fff14c40017ffc','hex'));
+  assert.equal(header+11,bytes.length,'last AAC frame of the fixture');
+  bytes[header+6]|=1;
+  const file=new Blob([bytes]), signal=new AbortController().signal;
+  await assert.rejects(exportTsAsMp4(file,ends,1.5,{write(){}},signal,()=>{}),
+    {name:'Mp4MergeError',message:/音声フレーム/});
+  let plan, writes=0;
+  try {
+    await assert.rejects(async()=>{
+      plan=await preparePair(new Blob([ts]),file,{video:{},audio:{}},false,signal);
+      await plan.writeTo({write(){writes++;}},signal,()=>{});
+    },{name:'Mp4MergeError',message:/音声フレーム/});
+    assert.equal(writes,0);
+  } finally {plan?.dispose();}
+});
+
 test('small AAC alignment offsets across an 18-minute TS do not count as a single long pause', async () => {
   const cycles = 720;
   const file = new Blob(Array(cycles).fill(ts));

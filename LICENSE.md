@@ -22,7 +22,7 @@
 
 第三者が権利を持つ部分には、それぞれのライセンスが適用されます。それらのライセンスが認める利用、改変および再配布の権利は保たれます。
 
-- **Mediabunny 1.66.2** はMozilla Public License 2.0です。対応するソースコードは公式配布物に収録されています。[同梱のライセンス全文](extension/vendor/mediabunny-LICENSE.txt) · [1.66.2のソースコードを含む配布物](https://registry.npmjs.org/mediabunny/-/mediabunny-1.66.2.tgz)
+- **Mediabunny 1.66.2** はMozilla Public License 2.0です。映蔵の同梱版には、未対応のAAC音声フレームをTSの読み取り時に検出する変更が含まれます。変更部分は同梱ファイル先頭の `eizoTsAdtsHeader` にあります。[同梱のライセンス全文](extension/vendor/mediabunny-LICENSE.txt) · [変更を含むソース](extension/vendor/mediabunny-1.66.2.mjs) · [元のソースを含む公式配布物](https://registry.npmjs.org/mediabunny/-/mediabunny-1.66.2.tgz)
 - **mux.js 6.3.0** はApache License 2.0です。[同梱のライセンス全文](extension/vendor/mux-LICENSE.txt) · [6.3.0のソースコード](https://github.com/videojs/mux.js/tree/v6.3.0)
 - **yt-dlp、FFmpeg、ffprobe** はWindowsセットアップが各配布元から取得する外部ツールです。各ツールおよびその構成部分には、取得する配布版のライセンスが適用されます。[yt-dlpのライセンス情報](https://github.com/yt-dlp/yt-dlp#licensing) · [FFmpegのライセンス情報](https://ffmpeg.org/legal.html) · [Windowsビルドの配布元](https://github.com/GyanD/codexffmpeg/releases)
 

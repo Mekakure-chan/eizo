@@ -10,7 +10,7 @@ import {
 import { audioClockOffset, indexedJoinOutput } from './paired-mp4.mjs';
 import { Mp4MergeError, classifyMergeError } from './mp4-merge-compat.mjs';
 import { TrackTime } from './mp4-track-time.mjs';
-import { checkPackedStart, fillPackedSilence, packedStart, silentAac, unwrapNear } from './packed-audio.mjs';
+import { aacFrameDuration, checkPackedStart, fillPackedSilence, packedStart, scanPackedAudio, unwrapNear } from './packed-audio.mjs?v=2';
 
 const EPSILON = 1e-6;
 const noOverlap = '映像と音声の再生時刻が重なる区間がありません。';
@@ -330,7 +330,8 @@ async function mux(video, audio, clipPlan, writer, signal, progress) {
 
   const videoOnly = new Set();
   const packets = (track,kind,options) => selectedPackets(track,clips,kind,firstAxis,globalOrigin,signal,options,videoOnly);
-  let trailingSilence = 0, filler;
+  let trailingSilence = 0;
+  const audioStep=audio && aacFrameDuration(audio);
   async function* audioFrames(options) {
     let previousEnd, quiet = 0, clipIndex = 0;
     for await (const item of packets(audio,'audio',options)) {
@@ -350,31 +351,30 @@ async function mux(video, audio, clipPlan, writer, signal, progress) {
         if (Math.abs(gap - quiet) > tolerance) {
           throw new Mp4MergeError('無音区間の長さと、その前後の音声の再生時刻が一致しません。');
         }
-        if (gap > EPSILON) {
-          filler ??= silentAac(audio);
-          const count = Math.round(gap / filler.duration);
-          for (let i = 0; i < count; i++) {
-            signal.throwIfAborted();
-            yield {packet:filler, timestamp:previousEnd + i * filler.duration};
-          }
+        if (gap > EPSILON && !audioStep) {
+          throw new Mp4MergeError('途中の無音区間に続く音声を、この形式では同じ時刻に保存できません。');
         }
       }
       quiet = 0;
-      previousEnd = item.timestamp + item.packet.duration;
-      yield item;
+      previousEnd = item.timestamp + (audioStep || item.packet.duration);
+      yield item.packet.clone({timestamp:item.timestamp});
     }
     // With no returning sound the audio track can end at its final real sample.
     trailingSilence = quiet;
   }
   async function* outputAudio(options) {
-    if (audio?.format !== ADTS) { yield* audioFrames(options); return; }
-    async function* timed() {
-      for await (const {packet,timestamp} of audioFrames(options)) yield packet.clone({timestamp});
+    // Count silence once on the complete retained clock, including small
+    // gaps between intact TS segments on either side of an omitted segment.
+    for await (const packet of fillPackedSilence(audio,audioFrames(options),signal,expectedDuration)) {
+      yield {packet,timestamp:packet.timestamp};
     }
-    for await (const packet of fillPackedSilence(audio,timed(),signal)) yield {packet,timestamp:packet.timestamp};
   }
   async function* audioPackets(options) {
     for await (const item of outputAudio(options)) yield item.packet;
+  }
+  if (audio?.format === ADTS) {
+    const retained = new Blob(audio.segments.map(s => audio.file.slice(s.byteStart,s.byteEnd)));
+    await scanPackedAudio(retained,signal);
   }
   const {output,image,sound} = await indexedJoinOutput(video,audio,packets(video,'video',headersOnly),audioPackets,writer,signal);
   const vi = packets(video,'video');

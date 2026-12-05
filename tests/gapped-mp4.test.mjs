@@ -247,6 +247,29 @@ test('a gapped export exposes playback metadata before the first sample', async 
   } finally { cut.dispose(); }
 });
 
+test('repeated video-only TS intervals do not accumulate decoded AAC drift',async () => {
+  const silent=await readFile(new URL('./fixtures/video-only.ts',import.meta.url));
+  const chunks=[],segments=[];
+  let bytes=0;
+  for(let i=0;i<41;i++) {
+    const data=shiftTimestamps(i%2 ? silent : tsBytes,i*135000);
+    chunks.push(data);
+    segments.push({start:1.5*i,end:1.5*(i+1),byteStart:bytes,byteEnd:bytes+data.length});
+    bytes+=data.length;
+  }
+  const plan=await prepareGappedMp4(new Blob(chunks),null,{video:{segments}});
+  try {
+    const output=await writePrepared(plan), audio=await packetTimes(output,'audio');
+    const errors=[];
+    for(let i=0;i<=20;i++) {
+      const time=i*3, at=audio.findIndex(p=>Math.abs(p.timestamp-audio[0].timestamp-time)<.0001);
+      assert.ok(at>=0,'returning audio at '+time);
+      errors.push(Math.abs(at*1024/48000-time));
+    }
+    assert.ok(Math.max(...errors)<.011,'decoded audio clock error '+Math.round(Math.max(...errors)*1000)+' ms');
+  } finally {plan.dispose();}
+});
+
 test('a long retained interval cannot silently end after its first few video packets', async () => {
   const {file,tracks} = muxedGap();
   delete tracks.audio;

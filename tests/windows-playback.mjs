@@ -36,10 +36,15 @@ async function makeMovie(name,seconds,rate,gop) {
   const input = await openAsBlob(path.join(scratch,name+'.ts'));
   assert.equal(ends.at(-1),input.size);
   assert.equal(durations.length,ends.length);
+  await writeTs(result,input,ends,durations.reduce((a,b)=>a+b,0),durations.at(-1));
+  return {reference,result};
+}
+
+async function writeTs(result,input,ends,duration,lastDuration) {
   const file = await open(path.join(scratch,result),'wx');
   let position = 0;
   try {
-    await exportTsAsMp4(input,ends,durations.reduce((a,b)=>a+b,0),{
+    await exportTsAsMp4(input,ends,duration,{
       seek(at) { position=at; },
       async write(bytes) {
         if (bytes.type === 'write') { position=bytes.position; bytes=bytes.data; }
@@ -50,9 +55,8 @@ async function makeMovie(name,seconds,rate,gop) {
           position+=bytesWritten; at+=bytesWritten;
         }
       }
-    },new AbortController().signal,()=>{},false,durations.at(-1));
+    },new AbortController().signal,()=>{},false,lastDuration);
   } finally { await file.close(); }
-  return {reference,result};
 }
 
 async function timestamps(file,track) {
@@ -104,6 +108,32 @@ async function audioPackets(file) {
   return [...stdout.matchAll(/pts_time=([-\d.]+)[^\n]*?data_hash=MD5:([a-f0-9]+)/g)].map(m=>({time:Number(m[1]),hash:m[2]}));
 }
 
+// The mono 44.1 kHz sine fixture has no packets containing only digital
+// silence. Verify each added packet covers a real gap, then compare every
+// original AAC packet with the reference, including both sides of every cut.
+function originalAudio(source,saved) {
+  const silence='834b2c4507f466b042fb9d9add4f86f2', step=1024/44100, kept=[];
+  assert.ok(source.every(p=>p.hash!==silence));
+  let padding=0, previousTime=-Infinity;
+  for (const packet of saved) {
+    assert.ok(packet.time>previousTime,'saved AAC packet order');
+    previousTime=packet.time;
+    if (packet.hash===silence) {
+      assert.ok(kept.length && packet.time>=kept.at(-1).time+step-.001,'silence overlaps source audio');
+      padding++;
+      continue;
+    }
+    if (padding) {
+      const gap=packet.time-kept.at(-1).time-step;
+      assert.ok(gap>0 && Math.abs(gap-padding*step)<step+.001,'silence must agree with the source gap');
+      padding=0;
+    }
+    kept.push(packet);
+  }
+  assert.equal(padding,0,'no invented audio after the last source sample');
+  return kept;
+}
+
 function verifyOneCut(source,saved,kind) {
   let before=0;
   while (before<saved.length && source[before].hash===saved[before].hash) before++;
@@ -122,7 +152,8 @@ function verifyOneCut(source,saved,kind) {
 
 async function verifyCut(reference,result) {
   const image=verifyOneCut(await decodedFrames(reference),await decodedFrames(result),'video');
-  const sound=verifyOneCut(await audioPackets(reference),await audioPackets(result),'audio');
+  const audio=await audioPackets(reference);
+  const sound=verifyOneCut(audio,originalAudio(audio,await audioPackets(result)),'audio');
   assert.ok(Math.abs(image.shiftBefore-sound.shiftBefore)<.001 && Math.abs(image.shiftAfter-sound.shiftAfter)<.001,
     'audio and video must lose the same amount of time');
 }
@@ -194,7 +225,7 @@ async function verifyEdgeCuts(name, reference) {
   ]) {
     const file = await saveWithGap(name,missing,label);
     const vr = retainedRuns(video,await decodedFrames(file));
-    const ar = retainedRuns(audio,await audioPackets(file));
+    const ar = retainedRuns(audio,originalAudio(audio,await audioPackets(file)));
     assert.equal(vr.length,count,label+' video runs');
     assert.equal(ar.length,count,label+' audio runs');
     for (const [runs,source] of [[vr,video],[ar,audio]]) {
@@ -268,5 +299,4 @@ for (const [name,seconds,rate,gop] of [['vfr-short',38,30,48],['vfr-hour',3720,1
   if (seconds < 60) await verifyEdgeCuts(name,movie.reference);
   console.log(name,'playback check passed');
 }
-const packedMovie=await verifyPackedPulses(ffmpeg,scratch,writeJoin);
-await checkLavSeeks(packedMovie);
+for (const file of await verifyPackedPulses(ffmpeg,scratch,writeJoin,writeTs)) await checkLavSeeks(file);

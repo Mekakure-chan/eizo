@@ -5,7 +5,8 @@ import { preparePair } from '../extension/paired-mp4.mjs';
 import { prepareGappedMp4 } from '../extension/gapped-mp4.mjs';
 import { loadPlan } from '../extension/hls.mjs';
 import { capturePair } from '../extension/renditions.mjs';
-import { BlobSource, EncodedPacketSink, Input, MP4, MPEG_TS } from '../extension/vendor/mediabunny-1.66.2.mjs';
+import { BlobSource, BufferTarget, EncodedAudioPacketSource, EncodedPacketSink, Input, MP4, MPEG_TS,
+  Mp4OutputFormat, Output } from '../extension/vendor/mediabunny-1.66.2.mjs';
 import { shiftTimestamps } from './ts-changes.mjs';
 import { timestampTag } from './packed-audio-fixture.mjs';
 
@@ -204,4 +205,96 @@ test('a clock jump outside the archive cannot silently discard retained audio af
   const audio=new Blob([input.file.slice(0,segment.byteStart),bad,input.file.slice(segment.byteStart+bad.length)]);
   const capture={video:{segments:[{start:0,end:18,byteStart:0,byteEnd:video.size}]},audio:{segments:input.segments}};
   await assert.rejects(async()=>save(await prepareGappedMp4(video,audio,capture,signal)),/音声.*時刻/);
+});
+
+async function fragmentedSound(span) {
+  const target=new BufferTarget(), sound=new EncodedAudioPacketSource('aac');
+  const output=new Output({format:new Mp4OutputFormat({fastStart:'fragmented',minimumFragmentDuration:.2}),target});
+  output.addAudioTrack(sound);
+  await output.start();
+  for(let i=0;i<blocks;i++) {
+    for(const [j,p] of frames.entries()) {
+      await sound.add(p.clone({timestamp:(span*i+step*j)/90000}),
+        {decoderConfig:{codec:'mp4a.40.2',sampleRate:48000,numberOfChannels:1}});
+    }
+  }
+  sound.close();
+  await output.finalize();
+  return new Blob([target.buffer]);
+}
+
+for (const container of ['TS','fragmented MP4']) test('separate '+container+' audio with short gaps keeps the decoded sample clock on the source clock',async () => {
+  const span=frames.length*step+1440;
+  const source=container==='TS' ? new Blob(Array.from({length:blocks},(_,i)=>shiftTimestamps(tones,i*span))) : await fragmentedSound(span);
+  const capture={video:{programTime:0},audio:{programTime:0}};
+  const output=await save(await preparePair(video,source,capture,false,signal));
+  const saved=await packets(output,'audio',MP4);
+  const errors=[];
+  for(let i=0;i<blocks;i++) {
+    const time=i*span/90000;
+    const at=saved.findIndex(p=>Math.abs(p.timestamp-time)<.0001 && Buffer.from(p.data).equals(frames[0].data.subarray(7)));
+    assert.ok(at>=0,'source AAC at '+time);
+    errors.push(Math.abs(at*1024/48000-time));
+  }
+  assert.ok(Math.max(...errors)<.011,'decoded audio clock error '+Math.round(Math.max(...errors)*1000)+' ms');
+});
+
+test('live capture starting inside an audio gap excludes sound from before the picture',async () => {
+  const first=frames.slice(0,20).map(p=>p.data), later=frames.slice(2).map(p=>p.data);
+  const audio=new Blob([timestampTag(90000),...first,timestampTag(90000+6*90000),...later]);
+  const capture={video:{programTime:100+4},audio:{programTime:100},partial:true};
+  const output=await save(await preparePair(video,audio,capture,true,signal));
+  const picture=await packets(output,'video',MP4), saved=await packets(output,'audio',MP4);
+  assert.ok(Math.abs(picture[0].timestamp)<.001,'first picture starts at '+picture[0].timestamp+' s');
+  assert.ok(saved.every(p=>!Buffer.from(p.data).equals(first.at(-1).subarray(7)) || p.timestamp>=2));
+  const resumed=saved.find(p=>Buffer.from(p.data).equals(later[0].subarray(7)));
+  assert.ok(resumed && Math.abs(resumed.timestamp-2)<.0001,'sound resumes two seconds into the picture');
+});
+
+test('small timestamp jitter after inserted silence keeps real AAC within one decoded frame',async () => {
+  const data=frames.map(p=>p.data), offsets=[0,.012,.008,.012,.008,0];
+  const parts=offsets.flatMap((off,i)=>[timestampTag(Math.round(videoStart*90000)+i*frames.length*step+off*90000),...data]);
+  const output=await save(await preparePair(video,new Blob(parts),{video:{},audio:{}},false,signal));
+  const sound=await packets(output,'audio',MP4);
+  for(const [i,off] of offsets.entries()) {
+    const time=i*data.length*1024/48000+off;
+    const at=sound.findIndex(p=>Math.abs(p.timestamp-time)<.0001 && Buffer.from(p.data).equals(data[0].subarray(7)));
+    assert.ok(at>=0,'original frame '+i);
+    assert.ok(Math.abs(at*1024/48000-time)<=1024/48000+.00002,'no accumulating jitter');
+  }
+});
+
+test('a rate change inside a retained packed segment cannot be replaced with silence',async () => {
+  const changed=await packets(new Blob([await readFile(new URL('./fixtures/stereo-tones-44100.ts',import.meta.url))]),'audio',MPEG_TS);
+  const source=soundtrack(Math.round(videoStart*90000),count*step,blocks-1);
+  const parts=[],segments=[];
+  let length=0;
+  for (const [i,segment] of source.segments.entries()) {
+    const part=i===2 ? new Blob([timestampTag(Math.round(videoStart*90000)+i*count*step),
+      ...frames.slice(0,20).map(p=>p.data),...changed.slice(0,20).map(p=>p.data)]) : source.file.slice(segment.byteStart,segment.byteEnd);
+    segments.push({...segment,byteStart:length,byteEnd:length+part.size});
+    parts.push(part);length+=part.size;
+  }
+  const tracks={video:{segments:[{start:0,end:18,byteStart:0,byteEnd:video.size}]},audio:{segments}};
+  let writes=0, prepared;
+  try {
+    await assert.rejects(async()=>{
+      prepared=await prepareGappedMp4(video,new Blob(parts),tracks,signal);
+      await prepared.writeTo({write(){writes++;}},signal,()=>{});
+    },{name:'Mp4MergeError',message:/音声.*形式/});
+    assert.equal(writes,0);
+  } finally {prepared?.dispose();}
+});
+
+test('an isolated TS timestamp far beyond both playlists cannot extend a short movie with invented silence',async () => {
+  const source=new Blob([tones,shiftTimestamps(tones,120*90000)]);
+  const capture={video:{duration:18,programTime:0},audio:{duration:1.1,programTime:0}};
+  let writes=0, plan;
+  try {
+    await assert.rejects(async()=>{
+      plan=await preparePair(video,source,capture,false,signal);
+      await plan.writeTo({write(){writes++;}},signal,()=>{});
+    },{name:'Mp4MergeError',message:/時刻/});
+    assert.equal(writes,0);
+  } finally {plan?.dispose();}
 });

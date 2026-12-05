@@ -12,6 +12,8 @@ export async function testModuleUpdate({context,base,cdn,project,extension}) {
     // A page that was already open can keep the public media API from 1.6.24.
     await writeFile(path.join(dir,'media.mjs'),"export {httpUrl,hostPattern,fullPlaylistUrl,safeName,timeLabel,videosFrom,providerHints,writeMediaBlocks,element} from '../media.mjs';");
     await writeFile(path.join(dir,'http-body.mjs'),"export {canCheckBodyLength} from '../http-body.mjs';");
+    const oldClock="export {applyPackedClock,checkPackedStart,fillPackedSilence,packedStart,silentAac,unwrapNear,wrapPeriod} from '../packed-audio.mjs';";
+    await writeFile(path.join(dir,'packed-audio.mjs'),oldClock);
     const history = process.env.HLS_TEST_OLD_MODULES;
     if (history) {
       for (const file of ['mp4','queue-transfer']) await copyFile(path.join(history,file+'-'+version+'.mjs'),path.join(dir,file+'.mjs'));
@@ -28,12 +30,14 @@ export async function testModuleUpdate({context,base,cdn,project,extension}) {
       const hasMergeClass = await probe.evaluate(async withHistory => {
         await import('./media.mjs');
         await import('./http-body.mjs'); // Keep the module surface already loaded by 1.6.28.
+        const cachedClock=await import('./packed-audio.mjs'); // Keep the public surface from 1.6.43.
+        if (cachedClock.aacFrameDuration) throw Error('Expected the earlier AAC module');
         window.loadedMp4 = await import('./mp4.mjs');
         if (withHistory) window.loadedTransfer = await import('./queue-transfer.mjs');
         return typeof loadedMp4.Mp4MergeError === 'function';
       },!!history);
       assert.equal(hasMergeClass,version==='1.6.12');
-      for (const file of ['mp4','queue-transfer','media','http-body']) await copyFile(path.join(shipped,file+'.mjs'),path.join(dir,file+'.mjs'));
+      for (const file of ['mp4','queue-transfer','media','http-body','packed-audio']) await copyFile(path.join(shipped,file+'.mjs'),path.join(dir,file+'.mjs'));
       const result = await probe.evaluate(async cdn => {
         if (await import('./mp4.mjs') !== window.loadedMp4) throw Error('Previous module context was lost');
         const {dropFiles,spool} = await import('./queue-files.mjs');

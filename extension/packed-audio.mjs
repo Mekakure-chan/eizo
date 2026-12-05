@@ -1,7 +1,8 @@
 import { ADTS, BlobSource, EncodedPacket, Input } from './vendor/mediabunny-1.66.2.mjs';
 import { Mp4MergeError } from './mp4-merge-compat.mjs';
-import { packedAudioReader } from './hls-packets.mjs';
+import { packedAudioReader } from './hls-packets.mjs?v=2';
 import { adtsFormat } from './ts-audio-hint.mjs';
+import { silentAacData } from './aac-silence.mjs';
 
 export const wrapPeriod = 2 ** 33 / 90000;
 const tick = 1/90000;
@@ -29,35 +30,63 @@ export function unwrapNear(timestamp, expected) {
   return timestamp + Math.round((expected-timestamp)/wrapPeriod)*wrapPeriod;
 }
 
-export function silentAac(audio) {
-  const {codec,sampleRate,numberOfChannels} = audio.decoderConfig;
+// A container can stretch a packet's duration to the next timestamp, but an
+// ordinary AAC-LC frame still decodes to 1024 samples. Only use that clock for
+// known 1024-sample layouts, including FFmpeg's explicit "SBR absent" suffix.
+function aacLayout(audio) {
+  const {codec,sampleRate,description} = audio.decoderConfig;
+  if (codec !== 'mp4a.40.2' || !Number.isFinite(sampleRate) || sampleRate <= 0) return null;
+  if (description) {
+    const asc = new Uint8Array(description.buffer ?? description,description.byteOffset ?? 0,description.byteLength);
+    const simple = asc.length === 2 || (asc.length === 5 && asc[2] === 0x56 && asc[3] === 0xe5 && asc[4] === 0);
+    const index = ((asc[0] & 7) << 1) | (asc[1] >> 7);
+    const rates = [96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000,7350];
+    if (!simple || (asc[0] >> 3) !== 2 || (asc[1] & 7) || rates[index] !== sampleRate) return null;
+    return (asc[1] >> 3) & 15;
+  }
   const header = audio.first.data;
-  const layout = ((header[2] & 1) << 2) | (header[3] >> 6);
-  if (codec !== 'mp4a.40.2' || adtsFormat(header) === undefined || (header[2] >> 6) !== 1 ||
-      (header[6] & 3) !== 0 || layout !== numberOfChannels || (layout !== 1 && layout !== 2) ||
-      !Number.isFinite(sampleRate) || sampleRate <= 0) {
+  if (adtsFormat(header) === undefined || (header[2] >> 6) !== 1 || (header[6] & 3)) return null;
+  return ((header[2] & 1) << 2) | (header[3] >> 6);
+}
+
+export function aacFrameDuration(audio) {
+  return aacLayout(audio) === null ? 0 : 1024/audio.decoderConfig.sampleRate;
+}
+
+export function silentAac(audio) {
+  const {description,numberOfChannels,sampleRate} = audio.decoderConfig;
+  const layout = aacLayout(audio);
+  const raw = layout === numberOfChannels && silentAacData(layout);
+  if (!raw) {
     throw new Mp4MergeError('途中の無音区間に続く音声を、この形式では同じ時刻に保存できません。');
   }
-  // A 1024-sample AAC-LC frame of digital silence with no coded spectral data.
-  const raw = layout === 1 ? [0,0,32,7] : [33,16,0,0,0,28];
+  const duration = 1024/sampleRate;
+  if (description) return new EncodedPacket(raw,'key',0,duration);
+  const header = audio.first.data;
   const size = 7 + raw.length;
   const bytes = new Uint8Array([255,241,header[2] & 0xfc,(layout & 3) << 6,size >> 3,((size & 7) << 5) | 31,252,...raw]);
-  return new EncodedPacket(bytes,'key',0,1024/sampleRate);
+  return new EncodedPacket(bytes,'key',0,duration);
 }
 
 // Compressed AAC always decodes to whole sample frames. Count silence against
 // the common playback clock, so rounding a fraction of a frame at every segment
 // cannot accumulate in players that render consecutive PCM samples.
-export async function* fillPackedSilence(audio, packets, signal) {
-  const step = audio.first.duration;
+export async function* fillPackedSilence(audio, packets, signal, expectedSpan) {
+  const step = aacFrameDuration(audio) || (audio.format === ADTS ? audio.first.duration : 0);
+  if (!step) { yield* packets; return; }
+  const tolerance = Math.max(2, Math.min(10,expectedSpan*.01));
   let first, previousEnd, frames = 0, silence;
   for await (const packet of packets) {
     signal.throwIfAborted();
     first ??= packet.timestamp;
     previousEnd ??= packet.timestamp;
     const gap = packet.timestamp - previousEnd;
-    const missing = Math.floor((packet.timestamp-first)/step - frames + .5 + tick/step);
-    if (missing < 0 || gap < -step-tick) throw clockError();
+    const balance = packet.timestamp-first-frames*step;
+    const missing = Math.floor((balance + tick)/step + .5);
+    // An inserted frame cannot be taken back. A small timestamp correction
+    // can leave it less than one decoded frame early or late.
+    if (balance < -step-tick || gap < -step-tick ||
+        (gap > tolerance && packet.timestamp-first > expectedSpan+tolerance)) throw clockError();
     if (missing > 0 && gap > tick) {
       silence ??= silentAac(audio);
       for (let n=0;n<missing;n++) {
@@ -67,7 +96,7 @@ export async function* fillPackedSilence(audio, packets, signal) {
       frames += missing;
     }
     yield packet;
-    previousEnd = packet.timestamp+packet.duration;
+    previousEnd = packet.timestamp+step;
     frames++;
   }
 }
@@ -82,16 +111,18 @@ function preceding(anchors,value,key) {
   return low;
 }
 
-// Old saved queues also contain all the original ID3 tags in their local AAC
-// file. Read their positions without copying media or requiring network access.
-export async function applyPackedClock(file, audio, expectedSpan, signal) {
-  const tags = [];
-  const scanner = packedAudioReader((at,end,frame) => {
-    if (tags.at(-1)?.frame === frame) tags.at(-1).end = end;
-    else tags.push({at,end,frame});
+// Check even frames the demuxer skips on a format change. Their absence must
+// never be mistaken for silence in a saved movie.
+export async function scanPackedAudio(file, signal, onTag) {
+  let format;
+  const scanner = packedAudioReader(onTag,header => {
+    const current = adtsFormat(header);
+    format ??= current;
+    if (current !== format || (header[6] & 3)) {
+      throw new Mp4MergeError('途中で音声の形式が変わったか、音声フレームの長さを確認できません。');
+    }
   });
   const reader = file.stream().getReader();
-  let frames;
   try {
     for (;;) {
       signal.throwIfAborted();
@@ -99,8 +130,22 @@ export async function applyPackedClock(file, audio, expectedSpan, signal) {
       if (done) break;
       scanner.push(value);
     }
-    frames = scanner.finish();
+    return scanner.finish();
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error?.invalidMedia) throw new Mp4MergeError('保存元の音声区間の形式または長さが不正です。',{cause:error});
+    throw error;
   } finally { await reader.cancel().catch(()=>{}); reader.releaseLock(); }
+}
+
+// Old saved queues also contain all the original ID3 tags in their local AAC
+// file. Read their positions without copying media or requiring network access.
+export async function applyPackedClock(file, audio, expectedSpan, signal) {
+  const tags = [];
+  const frames = await scanPackedAudio(file,signal,(at,end,frame) => {
+    if (tags.at(-1)?.frame === frame) tags.at(-1).end = end;
+    else tags.push({at,end,frame});
+  });
   const step = audio.first.duration;
   // A decoder that stopped at a format change must not turn its readable prefix
   // into a shorter, apparently successful movie.
@@ -136,13 +181,20 @@ export async function applyPackedClock(file, audio, expectedSpan, signal) {
   }
   audio.end += anchors.at(-1).shift;
   audio.packedClock = true;
+  function remember(packet) {
+    if (!packet) return null;
+    const result=corrected(packet);
+    starts.set(result,packet);
+    return result;
+  }
   audio.sink = {
     async getPacket(time) {
       const i=preceding(anchors,time,'time'), next=anchors[i+1];
       const local=next ? Math.min(time-anchors[i].shift,next.local-step) : time-anchors[i].shift;
-      const p=await original.getPacket(local);
-      if (!p) return null;
-      const result=corrected(p); starts.set(result,p); return result;
+      return remember(await original.getPacket(local));
+    },
+    async getNextPacket(packet) {
+      return remember(await original.getNextPacket(starts.get(packet) || packet));
     },
     async *packets(start,end,options) {
       for await (const p of original.packets(starts.get(start) || start,end,options)) yield corrected(p);
