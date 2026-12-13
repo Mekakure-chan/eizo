@@ -41,6 +41,7 @@ function tsTimeline(muxer) {
     muxer.on(kind + 'SegmentTimingInfo', value => current.set(kind, value));
   }
   return {
+    get video() { return current.get('video'); },
     collect() {
       const timing = current;
       current = new Map();
@@ -187,15 +188,47 @@ function tsAudioClock(duration,signal) {
   };
 }
 
+// Keep the previous AAC layout only for an explicit video-only programme.
+// Count whole packets from the last decoded sample to the new picture end,
+// carrying the remainder across parts instead of rounding each duration.
+const silenceEdgeTolerance = 90000 / 4; // allow for priming and picture reordering
+function* videoOnlyAudio(track, video, previous, signal, part) {
+  const last = previous?.audio?.frames.at(-1), prior = previous?.timing.get('video');
+  if (!last || !prior || !video || !(video.end.dts > video.start.dts)) return;
+  const {audioobjecttype,channelcount,samplerate,samplingfrequencyindex,samplesize} = track;
+  const data = audioobjecttype === 2 && silentAacData(channelcount);
+  if (!data) throw new Mp4MergeError(part+'の音声形式では映像だけの区間に無音を追加できません。');
+  const step = 90000*1024/samplerate;
+  const start = track.timelineStartInfo.dts+video.start.dts;
+  const from = video.start.dts <= prior.start.dts ? start : last.dts+step;
+  const count = Math.floor((track.timelineStartInfo.dts+video.end.dts-from+1)/step);
+  if (Math.abs(from-start) > silenceEdgeTolerance || !(count > 0 && count <= 65535)) {
+    throw new Mp4MergeError(part+'で無音区間の長さと音声の再生時刻が一致しません。');
+  }
+  for (let i=0;i<count;i++) {
+    signal.throwIfAborted();
+    const dts = from+i*step;
+    yield {data,dts,pts:dts,audioobjecttype,channelcount,samplerate,samplingfrequencyindex,samplesize,sampleCount:1024,archiveSilence:true};
+  }
+}
+
 async function* tsSegments(file, ends, duration, signal, {audioOnly=false,finalPartDuration=0,checkPrefix=false,padAudio=false} = {}) {
   const {Transmuxer} = globalThis.muxjs;
-  let events = [], audio, emitted = false, pending;
+  let events = [], audio, emitted = false, pending, part;
   const alignAudio=padAudio && tsAudioClock(duration,signal);
   const muxer = new Transmuxer({remux:true,keepOriginalTimestamps:false,continuousArchive:true,onArchiveVideoDuration(estimated, measured) {
     const video = pending?.timing.get('video');
     if (!video || (pending.events.length && !setBoundaryDuration(pending.events,estimated,measured))) return;
     video.end = {...video.end,dts:video.end.dts+measured-estimated,pts:video.end.pts+measured-estimated};
+  },onArchiveVideoOnly(track) {
+    return videoOnlyAudio(track,timeline.video,pending,signal,part);
   },onAudioFrames(frames,track) {
+    // Check the first real packet before either padding or re-encoding could
+    // turn a contradictory timestamp into apparently continuous sound.
+    if (pending?.audio?.frames[0].archiveSilence && !frames[0].archiveSilence && timeline.video &&
+        Math.abs(frames[0].dts-track.timelineStartInfo.dts-timeline.video.start.dts) > silenceEdgeTolerance) {
+      throw new Mp4MergeError(part+'で無音区間の終了時刻と音声の再開時刻が一致しません。');
+    }
     const first = frames.find(frame => frame.samplerate) || track;
     const rate = first.samplerate, channels = first.channelcount, profile = first.audioobjecttype;
     let different;
@@ -249,11 +282,14 @@ async function* tsSegments(file, ends, duration, signal, {audioOnly=false,finalP
         consumed += count;
         offset += count;
         if (consumed !== ends[segment]) continue;
-        const part = (segment+1)+'/'+ends.length+' 区間目';
+        part = (segment+1)+'/'+ends.length+' 区間目';
         muxer.flush();
-        if (!emitted) throw new Mp4MergeError(part + 'から映像も音声も読み取れませんでした。');
-        // Wait one boundary for the next actual DTS before writing this segment.
         const timing=timeline.collect();
+        if (!emitted) {
+          const missing = timing.has('video') ? '音声を' : timing.has('audio') ? '映像を' : '映像も音声も';
+          throw new Mp4MergeError(part+'から'+missing+'読み取れませんでした。');
+        }
+        // Wait one boundary for the next actual DTS before writing this segment.
         if (pending) yield finish(pending,timing);
         if (finalPartDuration > 0 && segment === ends.length-2) {
           cadence = precedingCadence(events);

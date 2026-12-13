@@ -13,8 +13,9 @@ function fitName(stem, ending) {
 export function safeName(label, extension, output = {}) {
   let stem = (label || '動画').normalize('NFC').trimEnd().replace(/\.(?:m3u8|mpd|mp4|webm|ogv|mov|m4v|mkv|mpg|mpeg|avi|3gp|ts)$/i, '');
   stem = stem.replace(/[<>:"/\\|?*\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '_').trim();
-  stem = [...stem].slice(0, 64).join('').replace(/^\.+|[ .]+$/g, '') || '動画';
-  if (/^(?:con|prn|aux|nul|(?:com|lpt)[1-9¹²³])(?:\.|$)/i.test(stem)) stem = '_' + stem;
+  stem = [...stem].slice(0, 64).join('').replace(/^[ .]+|[ .]+$/g, '') || '動画';
+  // Windows checks the first component after trimming spaces before its dot.
+  if (/^(?:con|conin\$|conout\$|prn|aux|nul|(?:com|lpt)[1-9¹²³]) *(?:\.|$)/i.test(stem)) stem = '_' + stem;
   const marker = output.omittedRanges?.length ? missing : output.interruption ? partial : '';
   return fitName(stem,marker + '.' + extension);
 }

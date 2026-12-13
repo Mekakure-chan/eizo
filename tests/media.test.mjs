@@ -79,6 +79,15 @@ test('safe filenames preserve Japanese titles, remove a padded extension and esc
   assert.equal(safeName('COM²の記録','mp4'),'COM²の記録.mp4');
 });
 
+test('Windows device names remain reserved with spaces before the first dot or another suffix', () => {
+  for (const stem of ['CON .trailer','nul  .part','LPT1 .予告','aux  ...foo','CONIN$.part','conout$']) {
+    assert.equal(safeName(stem+'.mp4','mp4'),'_'+stem+'.mp4');
+  }
+  assert.equal(safeName('... CON.mp4','mp4'),'_CON.mp4');
+  assert.equal(safeName('COM2 番組.予告.mp4','mp4'),'COM2 番組.予告.mp4');
+  assert.equal(safeName('CONIN 予告.mp4','mp4'),'CONIN 予告.mp4');
+});
+
 test('HLS master selects the highest video variant and the default audio from its group', () => {
   const master = parse('#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="other",DEFAULT=YES,URI="wrong.m3u8"\n' +
     '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",AUTOSELECT=YES,URI="en.m3u8"\n' +

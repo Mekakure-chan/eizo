@@ -4949,6 +4949,15 @@
 
       offset = 12 + programInfoLength;
 
+      // Eizo: only a complete, current, single H.264 declaration proves
+      // silence. An unrecognised audio codec must not look like video alone.
+      if (archiveVideo) {
+        var entryEnd = offset + 5 + (((payload[offset + 3] & 15) << 8) | payload[offset + 4]);
+        archiveVideo.videoOnly = archiveVideo.videoOnly !== false && payload[0] === 2 &&
+          payload[6] === 0 && payload[7] === 0 && tableEnd + 4 <= payload.length &&
+          payload[offset] === streamTypes.H264_STREAM_TYPE && entryEnd === tableEnd;
+      }
+
       while (offset < tableEnd) {
         var streamType = payload[offset];
         var pid = (payload[offset + 1] & 0x1F) << 8 | payload[offset + 2]; // only map a single elementary_pid for audio and video stream types
@@ -6554,7 +6563,7 @@
    */
 
 
-  _AudioSegmentStream = function AudioSegmentStream(track, options) {
+  _AudioSegmentStream = function AudioSegmentStream(track, options, archiveVideo) {
     var adtsFrames = [],
         sequenceNumber,
         earliestAllowedDts = 0,
@@ -6593,6 +6602,11 @@
     this.flush = function () {
       var frames, moof, mdat, boxes, frameDuration, segmentDuration, videoClockCyclesOfSilencePrefixed; // return early if no audio data has been observed
 
+      // Video has flushed first. Keep the two-track coalescer in sync even
+      // when this part explicitly switched to a video-only programme.
+      if (!adtsFrames.length && archiveVideo && archiveVideo.videoOnly && options.onArchiveVideoOnly) {
+        for (var frame of options.onArchiveVideoOnly(track)) this.push(frame);
+      }
       if (adtsFrames.length === 0) {
         this.trigger('done', 'AudioSegmentStream');
         return;
@@ -7375,6 +7389,7 @@
         if (archiveVideo.first) archiveVideo.pid = null;
         archiveVideo.first = true;
         archiveVideo.contiguous = false;
+        archiveVideo.videoOnly = undefined;
       });
       // demux the streams
 
@@ -7433,7 +7448,7 @@
           if (audioTrack && !pipeline.audioSegmentStream) {
             // hook up the audio segment stream to the first track with aac data
             pipeline.coalesceStream.numberOfTracks++;
-            pipeline.audioSegmentStream = new _AudioSegmentStream(audioTrack, options);
+            pipeline.audioSegmentStream = new _AudioSegmentStream(audioTrack, options, archiveVideo);
             pipeline.audioSegmentStream.on('log', self.getLogTrigger_('audioSegmentStream'));
             pipeline.audioSegmentStream.on('timingInfo', self.trigger.bind(self, 'audioTimingInfo'));
             pipeline.audioSegmentStream.on('segmentTimingInfo', self.trigger.bind(self, 'audioSegmentTimingInfo')); // Set up the final part of the audio pipeline

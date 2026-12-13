@@ -505,6 +505,7 @@ try {
     if (mode === 'audiooverlap') { await testAudioOverlap(context,base); continue; }
     if (mode === 'silentinterlude' || mode === 'silentstereo') {
       await testSilentIntervalPlayback(context,base,mode === 'silentstereo' ? 2 : 1);
+      await testSilentIntervalPlayback(context,base,mode === 'silentstereo' ? 2 : 1,true);
       continue;
     }
     if (mode === 'moduleupdate') { await testModuleUpdate({context,base,cdn,project,extension}); continue; }

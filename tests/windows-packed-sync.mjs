@@ -63,6 +63,16 @@ export async function verifyPackedPulses(ffmpeg,scratch,writeJoin,writeTs) {
   const combined='flash-pulse-combined.mp4';
   await writeTs(combined,new Blob(parts),ends,seconds,10);
   await verifyMovie(combined);
+  // Alternate A/V with explicitly video-only parts. Check the decoded PCM
+  // clock across repeated returns, including the first pulse after an hour.
+  await ffmpeg('-i',video,'-t','10','-an','-c:v','copy','-muxdelay','0','-f','mpegts','flash-only.ts');
+  const silent=await readFile(path.join(scratch,'flash-only.ts'));
+  const audible=i=>i%2===0 || i===blocks-1;
+  const alternating=parts.map((part,i)=>audible(i) ? part : shiftTimestamps(silent,i*900000));
+  const interludes='flash-pulse-interludes.mp4';
+  let size=0;
+  await writeTs(interludes,new Blob(alternating),alternating.map(p=>size+=p.length),seconds,10);
+  await verifyMovie(interludes,audible);
   // Omit one full segment in the middle. Both adjacent pulses must keep
   // their positions, and small gaps in the retained segments still add up.
   const cutAt=Math.floor(blocks/2), kept=[], segments=[];
@@ -78,20 +88,19 @@ export async function verifyPackedPulses(ffmpeg,scratch,writeJoin,writeTs) {
   const cut='flash-pulse-cut.mp4';
   await writeJoin(cut,await prepareGappedMp4(new Blob(kept),null,{video:{segments}},new AbortController().signal));
   await verifyMovie(cut);
-  return [...results,combined,cut];
+  return [...results,combined,interludes,cut];
 
-  async function verifyMovie(result) {
+  async function verifyMovie(result,hasPulse=()=>true) {
     const audio=await pulses(result);
     const {stderr}=await ffmpeg('-v','info','-nostats','-i',result,'-map','0:v:0','-vf','blackdetect=d=0.1','-f','null','-');
     const flashes=[...stderr.matchAll(/black_end:([\d.]+)/g)].map(m=>Number(m[1])).filter(t=>t<seconds-1);
     assert.equal(flashes.length,blocks,'decoded flashes');
-    assert.equal(audio.length,blocks,'decoded pulses');
-    const errors=audio.map((time,i)=>{
-      assert.equal(flashes[i],10*i+.5,'picture cue '+i);
-      return (time-flashes[i])-(reference-.5);
-    });
+    flashes.forEach((t,i)=>assert.equal(t,10*i+.5,'picture cue '+i));
+    const cues=flashes.filter((_,i)=>hasPulse(i));
+    assert.equal(audio.length,cues.length,'decoded pulses');
+    const errors=audio.map((time,i)=>(time-cues[i])-(reference-.5));
     const worst=Math.max(...errors.map(Math.abs));
-    console.log(result,'decoded 62-minute flash/pulse sync:',blocks,'cues, largest error',(1000*worst).toFixed(3),'ms, final error',(1000*errors.at(-1)).toFixed(3),'ms');
+    console.log(result,'decoded 62-minute flash/pulse sync:',cues.length,'cues, largest error',(1000*worst).toFixed(3),'ms, final error',(1000*errors.at(-1)).toFixed(3),'ms');
     assert.ok(worst<.011,'decoded audio drift '+(1000*worst).toFixed(3)+' ms');
     for (const start of [600,3600,3710]) {
       const {stderr}=await ffmpeg('-v','info','-nostats','-ss',String(start),'-i',result,'-t','2','-vf','blackdetect=d=0.1',

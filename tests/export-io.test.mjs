@@ -517,6 +517,44 @@ test('an initially video-only programme can introduce audio at segment six witho
   } finally { input.dispose(); }
 });
 
+test('ordinary TS keeps pictures and the AAC clock through declared video-only intervals and the outro', async () => {
+  const tone = await mp4Fixture('blue-64x48.ts'), quiet = await mp4Fixture('blue-video-only.ts');
+  const parts = [tone,...Array(9).fill(quiet),tone,...Array(9).fill(quiet)];
+  const blocks = parts.map((part,i) => shiftTimestamps(part,i*45000));
+  const {video,audio} = await savedPackets(await indexedMovie(blocks,10,.5));
+  assert.equal(video.length,100);
+  const silence = '00002007';
+  const audible = audio.filter(p => p[3] !== silence);
+  assert.ok(audible.some(p => p[0]<.4));
+  assert.ok(audible.some(p => p[0]>5.2));
+  assert.ok(audible.every(p => p[0]<.55 || (p[0]>=4.95 && p[0]<5.55)));
+  assert.ok(Math.abs(audio.length*1024/48000-10) < .023,'decoded clock at the end');
+  assert.ok(Math.abs(audio.at(-1)[0]+audio.at(-1)[1]-10) < .023,'MP4 clock at the end');
+});
+
+test('returning AAC must agree with the end of the declared silence',async () => {
+  const tone = await mp4Fixture('blue-64x48.ts'), quiet = await mp4Fixture('blue-video-only.ts');
+  const intro = [tone,...Array(9).fill(quiet)].map((p,i) => shiftTimestamps(p,i*45000));
+  for (const delta of [-31500,31500]) {
+    await assert.rejects(indexedMovie([...intro,shiftTimestamps(tone,450000,450000+delta)],5.5,.5),
+      {name:'Mp4MergeError',message:/11\/11 区間目.*無音区間/});
+  }
+});
+
+test('lost AAC data or a switch to an unknown stream cannot be treated as declared silence', async () => {
+  const tone = await mp4Fixture('blue-64x48.ts');
+  const noAudio = Buffer.concat(Array.from({length:tone.length/188},(_,i) => tone.subarray(i*188,i*188+188))
+    .filter(p => ((p[1]&31)*256+p[2]) !== 257));
+  const unsupported = Buffer.from(noAudio);
+  const at = unsupported.indexOf(Buffer.from([0x0f,0xe1,1,0xf0,0]));
+  assert.ok(at>=0);
+  unsupported[at] = 0x81;
+  for (const part of [noAudio,unsupported]) {
+    await assert.rejects(indexedMovie([tone,shiftTimestamps(part,45000)],1,.5),
+      {name:'Mp4MergeError',message:/2\/2 区間目.*音声を読み取れ/});
+  }
+});
+
 test('without an AAC encoder a sample-rate switch clearly fails before publishing a wrong-pitch MP4', async () => {
   const source = await readFile(new URL('./fixtures/blue-tone-44100.ts',import.meta.url));
   const blocks = await withContinuousAudio(changedArchives.tschange.map(part => part.data),Array(7).fill(.5));
